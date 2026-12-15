@@ -1098,10 +1098,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             si.cbSize = sizeof(si);
             si.fMask = SIF_ALL;
             GetScrollInfo(hwnd, SB_VERT, &si);
+            const int step = Scale(L_CARD_H) + Scale(L_CARD_GAP);
             int pos = si.nPos;
             switch (LOWORD(wParam)) {
-                case SB_LINEUP:   pos -= Scale(30); break;
-                case SB_LINEDOWN: pos += Scale(30); break;
+                case SB_LINEUP:   pos -= step; break;
+                case SB_LINEDOWN: pos += step; break;
                 case SB_PAGEUP:   pos -= static_cast<int>(si.nPage); break;
                 case SB_PAGEDOWN: pos += static_cast<int>(si.nPage); break;
                 case SB_THUMBTRACK:
@@ -1111,6 +1112,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 default: return 0;
             }
             int max_pos = si.nMax - static_cast<int>(si.nPage) + 1;
+            // 尽量让滚动停在整张卡片边界上（max_pos 可以是非整卡位置）
+            if (step > 0 && pos < max_pos) {
+                int sn = ((pos + step / 2) / step) * step;
+                if (sn >= 0 && sn <= max_pos) pos = sn;
+            }
             if (pos > max_pos) pos = max_pos;
             if (pos < si.nMin) pos = si.nMin;
             if (pos != g_scroll) {
@@ -1129,7 +1135,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             si.cbSize = sizeof(si);
             si.fMask = SIF_ALL;
             GetScrollInfo(hwnd, SB_VERT, &si);
-            int pos = g_scroll - MulDiv(delta, Scale(60), WHEEL_DELTA);
+            const int step = Scale(L_CARD_H) + Scale(L_CARD_GAP);
+            int notches = delta / WHEEL_DELTA;
+            if (notches == 0) notches = (delta > 0) ? 1 : -1;
+            int pos = g_scroll - notches * step;
             int max_pos = si.nMax - static_cast<int>(si.nPage) + 1;
             if (pos > max_pos) pos = max_pos;
             if (pos < si.nMin) pos = si.nMin;
