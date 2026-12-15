@@ -423,7 +423,12 @@ void LayoutAll(int width, int height) {
         c.rc.top    = y;
         c.rc.bottom = y + card_h;
 
-        bool visible = (c.rc.bottom > card_top) && (c.rc.top < card_bottom);
+        bool card_visible = (c.rc.bottom > card_top) && (c.rc.top < card_bottom);
+        // 子控件无法被裁剪：只要露出来就会盖在顶部按钮或底部日志框上。
+        // 所以只有完整落在可见卡片区 [card_top, card_bottom] 内的控件才显示。
+        auto in_view = [&](int ctrl_y, int ctrl_h) {
+            return card_visible && ctrl_y >= card_top && ctrl_y + ctrl_h <= card_bottom;
+        };
 
         // 第一行：ID + 端口
         int row1 = y + Scale(12);
@@ -433,9 +438,9 @@ void LayoutAll(int width, int height) {
         int port_w = Scale(84);
 
         int x = pad + inner;
-        MoveCtrl(c.h_id, x + id_label_w, row1, id_w, field_h, visible);
+        MoveCtrl(c.h_id, x + id_label_w, row1, id_w, field_h, in_view(row1, field_h));
         int x2 = x + id_label_w + id_w + Scale(18);
-        MoveCtrl(c.h_port, x2 + port_label_w, row1, port_w, field_h, visible);
+        MoveCtrl(c.h_port, x2 + port_label_w, row1, port_w, field_h, in_view(row1, field_h));
 
         // 第二行：Secret + 随机
         int row2 = y + Scale(46);
@@ -443,10 +448,11 @@ void LayoutAll(int width, int height) {
         int rand_w = Scale(52);
         int sec_w = card_w - inner * 2 - sec_label_w - Scale(8) - rand_w;
         if (sec_w < Scale(70)) sec_w = Scale(70);
-        MoveCtrl(c.h_secret, x + sec_label_w, row2, sec_w, field_h, visible);
-        MoveCtrl(c.h_rand, x + sec_label_w + sec_w + Scale(8), row2, rand_w, field_h, visible);
+        MoveCtrl(c.h_secret, x + sec_label_w, row2, sec_w, field_h, in_view(row2, field_h));
+        MoveCtrl(c.h_rand, x + sec_label_w + sec_w + Scale(8), row2, rand_w, field_h, in_view(row2, field_h));
 
-        MoveCtrl(c.h_del, pad + card_w - Scale(34), y + Scale(10), Scale(24), Scale(24), visible);
+        int del_y = y + Scale(10), del_h = Scale(24);
+        MoveCtrl(c.h_del, pad + card_w - Scale(34), del_y, Scale(24), del_h, in_view(del_y, del_h));
 
         // 按钮行
         int by = y + card_h - Scale(12) - btn_h;
@@ -454,9 +460,10 @@ void LayoutAll(int width, int height) {
         int bw2 = Scale(92);
         int bw3 = Scale(72);
         int bx = pad + inner;
-        MoveCtrl(c.h_server, bx, by, bw1, btn_h, visible);
-        MoveCtrl(c.h_client, bx + bw1 + Scale(8), by, bw2, btn_h, visible);
-        MoveCtrl(c.h_stop,   bx + bw1 + bw2 + Scale(16), by, bw3, btn_h, visible);
+        bool btn_visible = in_view(by, btn_h);
+        MoveCtrl(c.h_server, bx, by, bw1, btn_h, btn_visible);
+        MoveCtrl(c.h_client, bx + bw1 + Scale(8), by, bw2, btn_h, btn_visible);
+        MoveCtrl(c.h_stop,   bx + bw1 + bw2 + Scale(16), by, bw3, btn_h, btn_visible);
     }
 
     InvalidateRect(g_hwnd, nullptr, FALSE);
