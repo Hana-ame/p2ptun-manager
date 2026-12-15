@@ -1,3 +1,8 @@
+// 让 assert 在 Release（NDEBUG）构建下也真正生效，否则 MSVC /DNDEBUG 会把断言编译掉，测试变成空跑。
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "../src/core.hpp"
 #include "../src/process_manager.hpp"
 
@@ -73,6 +78,8 @@ int main() {
     assert(parsedFromUri.proto == "hy2");
     assert(parsedFromUri.bandwidth_mbps == 100);
     assert(parsedFromUri.enabled == true);
+    // 每条隧道自带 secret 后，配对码里的 secret 必须落到这条规则上（否则回落到全局默认值，配对必失败）
+    assert(parsedFromUri.secret == "MySecret888");
 
     // 3. 测试从 CLI 命令导入配对
     std::string cli = BuildCliCommand(expRule, "MySecret888");
@@ -84,6 +91,7 @@ int main() {
     assert(parsedFromCli.id == "home-rdp");
     assert(parsedFromCli.name == "home-rdp");
     assert(parsedFromCli.port == "127.0.0.1:13389");
+    assert(parsedFromCli.secret == "MySecret888");
 
     // 4. 测试极简口令导入 (name:secret@port)
     TunnelRule parsedShort;
@@ -93,6 +101,15 @@ int main() {
     assert(parsedShort.id == "office-ssh");
     assert(parsedShort.name == "office-ssh");
     assert(parsedShort.port == "127.0.0.1:2222");
+    assert(parsedShort.secret == "hunter2");
+
+    // 4.2 验证「生成 CLI 命令 -> 再导入」这一往返不丢 secret
+    {
+        TunnelRule roundtrip;
+        std::string rtErr;
+        assert(ParsePairingInput(BuildCliCommand(expRule, "RoundTripSecret"), roundtrip, rtErr));
+        assert(roundtrip.secret == "RoundTripSecret");
+    }
 
     // 4.5 测试简易模式最小配置 (仅 secret + 每个 item 仅 id 和 port)
     {
@@ -285,6 +302,16 @@ int main() {
         assert(mgr.ImportFromPairingCode("my-nas:naspass123@5000", newId, mgrErr));
         auto afterImport = mgr.GetRowViews();
         assert(afterImport.size() == 4);
+
+        // 导入的极简口令 secret 必须写进该规则本身，并成为它的 EffectiveSecret
+        bool importedSecretOk = false;
+        for (const auto& r : afterImport) {
+            if (r.id == newId) {
+                importedSecretOk = (r.rule.secret == "naspass123") &&
+                                   (p2ptun::EffectiveSecret(r.rule, mgr.GetConfig()) == "naspass123");
+            }
+        }
+        assert(importedSecretOk);
 
         assert(mgr.DeleteRule(newId, mgrErr));
         assert(mgr.GetRowViews().size() == 3);
