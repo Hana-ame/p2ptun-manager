@@ -65,6 +65,8 @@ PerMonitorV2 声明，全部布局与字体按窗口 DPI 缩放（96-DPI 基准 
 
 ## 编译与测试
 
+> **提示**：所有 **build 和 CI 测试都在 GitHub Actions 上进行**（见 `.github/workflows/ci.yml`：Ubuntu 核心单测 + Windows MSVC x64 GUI 构建与 `ctest`）；**本地只做实机测试**（运行 `p2ptun-gui.exe` 实际交互验证），不需要在本地完整编译。推送后等 Actions 跑完看结果即可。
+
 ### Windows MSVC / MinGW
 
 ```powershell
