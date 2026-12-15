@@ -29,7 +29,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
@@ -468,14 +467,7 @@ void UpdateCardPositions(bool immediate_redraw) {
         move_one(c.h_stop,   m.btn_stop,   visible);
     }
 
-    BOOL endok = hdwp ? EndDeferWindowPos(hdwp) : FALSE;
-    { FILE* fp = nullptr; if (fopen_s(&fp, "layout_debug.log", "a") == 0 && fp) {
-        RECT cr{}; if (!g_cards.empty() && g_cards[0].h_id) GetWindowRect(g_cards[0].h_id, &cr);
-        RECT vr{}; if (g_card_view) GetWindowRect(g_card_view, &vr);
-        fprintf(fp, "UpdatePos immediate=%d endok=%d card_w=%d scroll=%d id=[%ld,%ld,%ld,%ld] view=[%ld,%ld,%ld,%ld] err=%lu\n",
-                (int)immediate_redraw, (int)endok, card_w, g_scroll, cr.left, cr.top, cr.right, cr.bottom,
-                vr.left, vr.top, vr.right, vr.bottom, GetLastError());
-        fclose(fp); } }
+    if (hdwp) EndDeferWindowPos(hdwp);
 
     SendMessageW(g_card_view, WM_SETREDRAW, TRUE, 0);
     UINT rdw = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | (immediate_redraw ? RDW_UPDATENOW : 0);
@@ -524,11 +516,6 @@ void LayoutAll(int width, int height) {
     if (g_card_view) {
         SetWindowPos(g_card_view, nullptr, 0, card_top, width, g_card_area_h,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-        { FILE* fp = nullptr; if (fopen_s(&fp, "layout_debug.log", "a") == 0 && fp) {
-            RECT vr{}; GetWindowRect(g_card_view, &vr); RECT cl{}; GetClientRect(g_hwnd, &cl);
-            fprintf(fp, "Layout w=%d h=%d view_scr=[%ld,%ld,%ld,%ld] client=%ldx%ld err=%lu\n",
-                    width, height, vr.left, vr.top, vr.right, vr.bottom, cl.right, cl.bottom, GetLastError());
-            fclose(fp); } }
     }
 
     const int card_h = Scale(L_CARD_H);
