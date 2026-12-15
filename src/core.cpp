@@ -1055,6 +1055,7 @@ bool ParsePairingInput(const std::string& raw_input, TunnelRule& out_rule, std::
         r.id = r.name;
         r.port = Trim(kv["port"]);
         if (r.port.empty()) r.port = "1080";
+        r.secret = Trim(kv["secret"]);
         r.proto = NormalizeProto(kv["proto"]);
         int bw = std::atoi(kv["bw"].c_str());
         r.bandwidth_mbps = bw > 0 ? bw : 100;
@@ -1095,7 +1096,7 @@ bool ParsePairingInput(const std::string& raw_input, TunnelRule& out_rule, std::
                     if ((arg == "-id" || arg == "-peer" || arg == "-name" || arg == "--id" || arg == "--peer" || arg == "--name") && i + 1 < tokens.size()) {
                         r.name = tokens[++i];
                     } else if ((arg == "-secret" || arg == "--secret") && i + 1 < tokens.size()) {
-                        ++i; // 密钥默认走全局 default_secret
+                        r.secret = tokens[++i];
                     } else if ((arg == "-target" || arg == "-listen" || arg == "--target" || arg == "--listen") && i + 1 < tokens.size()) {
                         r.port = tokens[++i];
                     } else if ((arg == "-proto" || arg == "-transport" || arg == "--proto") && i + 1 < tokens.size()) {
@@ -1160,7 +1161,7 @@ bool ParsePairingInput(const std::string& raw_input, TunnelRule& out_rule, std::
                 r.mode = "connect";
                 r.id = name;
                 r.name = name;
-                (void)secret;
+                r.secret = secret;
                 r.port = port_part;
                 r.enabled = true;
                 out_rule = NormalizeRule(r, "connect", "hy2", 100);
