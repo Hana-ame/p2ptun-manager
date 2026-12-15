@@ -299,7 +299,14 @@ int main() {
         }
 
         std::string newId, mgrErr;
-        assert(mgr.ImportFromPairingCode("my-nas:naspass123@5000", newId, mgrErr));
+        bool imported = mgr.ImportFromPairingCode("my-nas:naspass123@5000", newId, mgrErr);
+#ifndef _WIN32
+        // Linux 单测走模拟启动，必然返回 true；Windows CI 没放真实的 p2ptun.exe，
+        // auto_start 会失败（但规则本身已先写入管理器，下面照样校验）。
+        assert(imported);
+#else
+        (void)imported;
+#endif
         auto afterImport = mgr.GetRowViews();
         assert(afterImport.size() == 4);
 
