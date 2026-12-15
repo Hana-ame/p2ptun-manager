@@ -101,7 +101,8 @@ constexpr int L_SCROLL_W  = 16;
 int g_dpi = 96;
 
 HWND g_hwnd        = nullptr;
-HWND g_card_view   = nullptr;   // 卡片视口子窗口：卡片/控件都在它里面，由系统按视口自动裁剪
+HWND g_card_view   = nullptr;   // 卡片视口子窗口：固定大小的裁剪窗口
+HWND g_card_canvas = nullptr;   // 卡片画布子窗口：承载所有卡片与控件，滚动时仅整体平移此窗口
 HWND g_btn_add     = nullptr;
 HWND g_btn_log     = nullptr;
 HWND g_edt_log     = nullptr;
@@ -133,7 +134,7 @@ struct Card {
     HWND h_client = nullptr;
     HWND h_stop   = nullptr;
     HWND h_del    = nullptr;
-    RECT rc{};                      // 客户区坐标（已含滚动偏移）
+    RECT rc{};                      // 画布客户区坐标（固定，不含滚动偏移）
 };
 
 std::vector<Card> g_cards;
@@ -313,7 +314,7 @@ void LayoutAll(int width, int height);
 void BuildCards() {
     DestroyCards();
     if (!g_mgr) return;
-    HWND parent = g_card_view ? g_card_view : g_hwnd;
+    HWND parent = g_card_canvas ? g_card_canvas : (g_card_view ? g_card_view : g_hwnd);
     p2ptun::AppConfig cfg = g_mgr->GetConfig();
 
     int index = 0;
@@ -342,7 +343,7 @@ void BuildCards() {
     RECT rc{};
     GetClientRect(g_hwnd, &rc);
     LayoutAll(rc.right, rc.bottom);
-    if (g_card_view) InvalidateRect(g_card_view, nullptr, FALSE);
+    if (g_card_canvas) InvalidateRect(g_card_canvas, nullptr, FALSE);
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -428,25 +429,20 @@ void MoveCtrlRect(HWND h, const RECT& rc, bool visible) {
     MoveCtrl(h, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, visible);
 }
 
-// 批量原子更新卡片与子控件位置（禁 CopyBits + 暂停重绘 + 一次性同步刷新），消除滚动拖尾残影
-void UpdateCardPositions(bool immediate_redraw) {
-    if (!g_card_view) return;
+// 仅在窗口尺寸/卡片数量变化时布置画布内各卡片与子控件（坐标固定，滚动时不挪动子控件）
+void LayoutCardCanvas() {
+    if (!g_card_canvas) return;
     const int pad      = Scale(L_PADX);
     const int card_w   = std::max(Scale(360), g_card_view_w);
     const int card_h   = Scale(L_CARD_H);
     const int card_gap = Scale(L_CARD_GAP);
 
-    SendMessageW(g_card_view, WM_SETREDRAW, FALSE, 0);
-
     const int ctrl_count = static_cast<int>(g_cards.size()) * 8;
     HDWP hdwp = ctrl_count > 0 ? BeginDeferWindowPos(ctrl_count) : nullptr;
-    const UINT base_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS;
+    const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
 
-    auto move_one = [&](HWND h, const RECT& rc, bool vis) {
+    auto move_one = [&](HWND h, const RECT& rc) {
         if (!h) return;
-        UINT flags = vis
-            ? (base_flags | SWP_SHOWWINDOW)
-            : (base_flags | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW);
         int x = rc.left;
         int y = rc.top;
         int w = rc.right - rc.left;
@@ -460,26 +456,29 @@ void UpdateCardPositions(bool immediate_redraw) {
 
     for (size_t i = 0; i < g_cards.size(); ++i) {
         Card& c = g_cards[i];
-        int y = static_cast<int>(i) * (card_h + card_gap) - g_scroll;
+        int y = static_cast<int>(i) * (card_h + card_gap);
         c.rc = MakeRect(pad, y, pad + card_w, y + card_h);
 
-        bool visible = (c.rc.bottom > 0) && (c.rc.top < g_card_area_h);
         CardMetrics m = ComputeCardMetrics(c.rc);
-        move_one(c.h_id,     m.ed_id,      visible);
-        move_one(c.h_port,   m.ed_port,    visible);
-        move_one(c.h_secret, m.ed_secret,  visible);
-        move_one(c.h_rand,   m.btn_rand,   visible);
-        move_one(c.h_del,    m.btn_del,    visible);
-        move_one(c.h_server, m.btn_server, visible);
-        move_one(c.h_client, m.btn_client, visible);
-        move_one(c.h_stop,   m.btn_stop,   visible);
+        move_one(c.h_id,     m.ed_id);
+        move_one(c.h_port,   m.ed_port);
+        move_one(c.h_secret, m.ed_secret);
+        move_one(c.h_rand,   m.btn_rand);
+        move_one(c.h_del,    m.btn_del);
+        move_one(c.h_server, m.btn_server);
+        move_one(c.h_client, m.btn_client);
+        move_one(c.h_stop,   m.btn_stop);
     }
 
     if (hdwp) EndDeferWindowPos(hdwp);
+    InvalidateRect(g_card_canvas, nullptr, FALSE);
+}
 
-    SendMessageW(g_card_view, WM_SETREDRAW, TRUE, 0);
-    UINT rdw = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | (immediate_redraw ? RDW_UPDATENOW : 0);
-    RedrawWindow(g_card_view, nullptr, nullptr, rdw);
+// 滚动时仅平移单一画布子窗口，不搬动任何子控件、不强制擦除重绘，消除滚动屏闪与残影
+void ScrollCardsTo(int scroll_y) {
+    if (!g_card_canvas) return;
+    SetWindowPos(g_card_canvas, nullptr, 0, -scroll_y, 0, 0,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
 }
 
 void LayoutAll(int width, int height) {
@@ -513,18 +512,13 @@ void LayoutAll(int width, int height) {
     int log_y = height - Scale(12) - log_h;
     MoveCtrl(g_edt_log, pad, log_y, content_right - pad, log_h, g_show_log);
 
-    // ---- 卡片视口 ----
+    // ---- 卡片视口 + 画布 ----
     int card_top = Scale(L_HDR_H) + Scale(8);
     int card_bottom = g_show_log ? (log_y - Scale(10)) : (height - Scale(12));
     g_card_top = card_top;
     g_card_bottom = card_bottom;
     g_card_area_h = card_bottom - card_top;
     if (g_card_area_h < Scale(40)) g_card_area_h = Scale(40);
-
-    if (g_card_view) {
-        SetWindowPos(g_card_view, nullptr, 0, card_top, width, g_card_area_h,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-    }
 
     const int card_h = Scale(L_CARD_H);
     const int card_gap = Scale(L_CARD_GAP);
@@ -545,7 +539,17 @@ void LayoutAll(int width, int height) {
     si.nPos   = g_scroll;
     SetScrollInfo(g_hwnd, SB_VERT, &si, TRUE);
 
-    UpdateCardPositions(false);
+    if (g_card_view) {
+        SetWindowPos(g_card_view, nullptr, 0, card_top, width, g_card_area_h,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g_card_canvas) {
+        int canvas_h = std::max(g_card_area_h, content_h);
+        SetWindowPos(g_card_canvas, nullptr, 0, -g_scroll, width, canvas_h,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    LayoutCardCanvas();
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -618,34 +622,36 @@ void PaintAll(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
-// 卡片视口子窗口：只画卡片区，子窗口（输入框/按钮）由系统按视口自动裁剪，
-// 滚动/拖动/缩放时不会溢到 header 或日志区。
+// 卡片画布子窗口：仅对 ps.rcPaint 脏矩形做内存双缓冲绘制，滚动时只重绘新露出区域
 void PaintCards(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC hdc = BeginPaint(hwnd, &ps);
 
     RECT client{};
     GetClientRect(hwnd, &client);
-    int w = client.right;
-    int h = client.bottom;
-    if (w <= 0 || h <= 0) {
+    RECT pr = ps.rcPaint;
+    int pw = pr.right - pr.left;
+    int ph = pr.bottom - pr.top;
+    if (pw <= 0 || ph <= 0) {
         EndPaint(hwnd, &ps);
         return;
     }
+    int w = client.right;
 
     HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, pw, ph);
     HGDIOBJ old_bmp = SelectObject(mem, bmp);
+    SetViewportOrgEx(mem, -pr.left, -pr.top, nullptr);
 
-    FillRect(mem, &client, g_brush_bg);
+    FillRect(mem, &pr, g_brush_bg);
 
     const int pad    = Scale(L_PADX);
     const int radius = Scale(10);
     const int inner  = Scale(L_CARD_INNER);
     for (size_t i = 0; i < g_cards.size(); ++i) {
         const Card& c = g_cards[i];
-        if (c.rc.bottom <= 0) continue;
-        if (c.rc.top >= h) continue;
+        if (c.rc.bottom <= pr.top) continue;
+        if (c.rc.top >= pr.bottom) continue;
 
         COLORREF border = CLR_CARD_LINE;
         int border_w = 1;
@@ -703,7 +709,8 @@ void PaintCards(HWND hwnd) {
                    g_font, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
 
-    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SetViewportOrgEx(mem, 0, 0, nullptr);
+    BitBlt(hdc, pr.left, pr.top, pw, ph, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -831,35 +838,48 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
         fill_background_transparent = false;
     }
 
+    int bw = rc.right - rc.left;
+    int bh = rc.bottom - rc.top;
+    if (bw <= 0 || bh <= 0) return;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, bw, bh);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+    RECT local_rc = MakeRect(0, 0, bw, bh);
+
     int radius = Scale(6);
 
     if (fill_background_transparent) {
         // 透明按钮：用父窗口底色填充
-        FillRect(hdc, &rc, g_brush_card);
+        FillRect(mem, &local_rc, g_brush_card);
         // 悬停/按下时给一点背景
         if (pressed) {
-            FillRoundRect(hdc, rc, radius, RGB(0xFE, 0xE2, 0xE2), RGB(0xFE, 0xE2, 0xE2), 1);
+            FillRoundRect(mem, local_rc, radius, RGB(0xFE, 0xE2, 0xE2), RGB(0xFE, 0xE2, 0xE2), 1);
             fg = CLR_RED;
         }
-        SetBkMode(hdc, TRANSPARENT);
-        HGDIOBJ old_font = SelectObject(hdc, g_font_bold);
-        SetTextColor(hdc, fg);
-        DrawTextW(hdc, text.c_str(), -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-        SelectObject(hdc, old_font);
-        return;
+        SetBkMode(mem, TRANSPARENT);
+        HGDIOBJ old_font = SelectObject(mem, g_font_bold);
+        SetTextColor(mem, fg);
+        DrawTextW(mem, text.c_str(), -1, &local_rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        SelectObject(mem, old_font);
+    } else {
+        FillRect(mem, &local_rc, g_brush_card);
+        FillRoundRect(mem, local_rc, radius, bg, border, border_w);
+
+        SetBkMode(mem, TRANSPARENT);
+        HGDIOBJ old_font = SelectObject(mem, g_font);
+        SetTextColor(mem, fg);
+        RECT tr = local_rc;
+        if (pressed) OffsetRect(&tr, 0, 1);
+        DrawTextW(mem, text.c_str(), -1, &tr,
+                  DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+        SelectObject(mem, old_font);
     }
 
-    FillRect(hdc, &rc, g_brush_card);
-    FillRoundRect(hdc, rc, radius, bg, border, border_w);
-
-    SetBkMode(hdc, TRANSPARENT);
-    HGDIOBJ old_font = SelectObject(hdc, g_font);
-    SetTextColor(hdc, fg);
-    RECT tr = rc;
-    if (pressed) OffsetRect(&tr, 0, 1);
-    DrawTextW(hdc, text.c_str(), -1, &tr,
-              DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
-    SelectObject(hdc, old_font);
+    BitBlt(hdc, rc.left, rc.top, bw, bh, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
 }
 
 // ---------------------------------------------------------------------------
@@ -893,18 +913,14 @@ void RefreshStatuses() {
             c.traffic = tr;
             c.mode = md;
             EnableWindow(c.h_stop, run ? TRUE : FALSE);
-            InvalidateRect(c.h_server, nullptr, TRUE);
-            InvalidateRect(c.h_client, nullptr, TRUE);
-            InvalidateRect(c.h_stop, nullptr, TRUE);
+            InvalidateRect(c.h_server, nullptr, FALSE);
+            InvalidateRect(c.h_client, nullptr, FALSE);
+            InvalidateRect(c.h_stop, nullptr, FALSE);
+            if (g_card_canvas) InvalidateRect(g_card_canvas, &c.rc, FALSE);
             changed = true;
         }
     }
-    if (changed) {
-        RECT rc{};
-        GetClientRect(g_hwnd, &rc);
-        InvalidateRect(g_hwnd, &rc, FALSE);
-        if (g_card_view) InvalidateRect(g_card_view, nullptr, FALSE);
-    }
+    (void)changed;
 }
 
 // 把某张卡片的编辑框写回配置（不启动）
@@ -1101,9 +1117,30 @@ void HandleCommand(HWND hwnd, int id, int notify_code) {
 }
 
 // ---------------------------------------------------------------------------
-// 卡片视口子窗口过程
+// 卡片视口子窗口过程（仅负责裁剪视口与兜底背景）
 // ---------------------------------------------------------------------------
 LRESULT CALLBACK CardViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            FillRect(hdc, &ps.rcPaint, g_brush_bg);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEWHEEL:
+            if (g_hwnd) return SendMessageW(g_hwnd, WM_MOUSEWHEEL, wParam, lParam);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---------------------------------------------------------------------------
+// 卡片画布子窗口过程（绘制卡片、转发子控件消息）
+// ---------------------------------------------------------------------------
+LRESULT CALLBACK CardCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
@@ -1128,10 +1165,6 @@ LRESULT CALLBACK CardViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_MOUSEWHEEL:
             if (g_hwnd) return SendMessageW(g_hwnd, WM_MOUSEWHEEL, wParam, lParam);
             return 0;
-        case WM_SIZE:
-        case WM_MOVE:
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -1147,10 +1180,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             CreateUiResources();
 
             g_card_view = CreateWindowExW(
-                0, L"P2PTunCardViewClass", L"",
+                WS_EX_CONTROLPARENT, L"P2PTunCardViewClass", L"",
                 WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                 0, 0, 10, 10, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
             if (!g_card_view) return -1;
+
+            g_card_canvas = CreateWindowExW(
+                WS_EX_CONTROLPARENT, L"P2PTunCardCanvasClass", L"",
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0, 0, 10, 10, g_card_view, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (!g_card_canvas) return -1;
 
             g_btn_add    = MakeButton(hwnd, IDC_BTN_ADD, L"+ 新增隧道");
             g_btn_log    = MakeButton(hwnd, IDC_BTN_LOG, L"日志");
@@ -1206,14 +1245,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
-        case WM_MOVE:
         case WM_EXITSIZEMOVE: {
-            // 拖动/缩放结束后整窗及子控件重绘，避免移动过程中留下的残影
-            if (g_card_view) {
-                RedrawWindow(g_card_view, nullptr, nullptr,
-                             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-            }
-            InvalidateRect(hwnd, nullptr, TRUE);
+            if (g_card_canvas) InvalidateRect(g_card_canvas, nullptr, FALSE);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
 
@@ -1274,7 +1308,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (pos != g_scroll) {
                 g_scroll = pos;
                 SetScrollPos(hwnd, SB_VERT, g_scroll, TRUE);
-                UpdateCardPositions(true);
+                ScrollCardsTo(g_scroll);
             }
             return 0;
         }
@@ -1292,7 +1326,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (pos != g_scroll) {
                 g_scroll = pos;
                 SetScrollPos(hwnd, SB_VERT, g_scroll, TRUE);
-                UpdateCardPositions(true);
+                ScrollCardsTo(g_scroll);
             }
             return 0;
         }
@@ -1322,6 +1356,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY:
             g_stopping.store(true);
+            g_card_canvas = nullptr;
             g_card_view = nullptr;
             g_hwnd = nullptr;
             PostQuitMessage(0);
@@ -1377,9 +1412,20 @@ int RunGuiMain(HINSTANCE hInstance, int nCmdShow) {
     wcv.lpszClassName = kCardViewClass;
     RegisterClassExW(&wcv);
 
+    const wchar_t* kCardCanvasClass = L"P2PTunCardCanvasClass";
+    WNDCLASSEXW wcc{};
+    wcc.cbSize        = sizeof(wcc);
+    wcc.style         = CS_HREDRAW | CS_VREDRAW;
+    wcc.lpfnWndProc   = CardCanvasProc;
+    wcc.hInstance     = hInstance;
+    wcc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    wcc.hbrBackground = nullptr;
+    wcc.lpszClassName = kCardCanvasClass;
+    RegisterClassExW(&wcc);
+
     UpdateDpiFromWindow(GetDesktopWindow());
     HWND hwnd = CreateWindowExW(
-        0, kClassName, L"p2ptun 穿透管理器",
+        WS_EX_COMPOSITED, kClassName, L"p2ptun 穿透管理器",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
         CW_USEDEFAULT, CW_USEDEFAULT, Scale(600), Scale(620),
         nullptr, nullptr, hInstance, nullptr);
