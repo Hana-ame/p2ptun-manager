@@ -88,9 +88,10 @@ const COLORREF CLR_GRAY_LINE = RGB(0xD5, 0xD9, 0xDE);
 // 布局常量（96-DPI 基准）
 // ---------------------------------------------------------------------------
 constexpr int L_PADX      = 16;
-constexpr int L_HDR_H     = 88;
-constexpr int L_CARD_H    = 112;
+constexpr int L_HDR_H     = 94;
+constexpr int L_CARD_H    = 124;
 constexpr int L_CARD_GAP  = 10;
+constexpr int L_CARD_INNER = 16;
 constexpr int L_LOG_H     = 132;
 constexpr int L_SCROLL_W  = 16;
 
@@ -339,8 +340,56 @@ void BuildCards() {
 }
 
 // ---------------------------------------------------------------------------
-// 布局
+// 布局（绘制与控件定位共用同一套几何，保证对齐）
 // ---------------------------------------------------------------------------
+RECT MakeRect(int l, int t, int r, int b) {
+    RECT rc;
+    rc.left = l; rc.top = t; rc.right = r; rc.bottom = b;
+    return rc;
+}
+
+struct CardMetrics {
+    RECT lbl_id, ed_id, lbl_port, ed_port, btn_del;
+    int status_y = 0;
+    int status_h = 0;
+    RECT btn_server, btn_client, btn_stop;
+};
+
+CardMetrics ComputeCardMetrics(const RECT& rc) {
+    CardMetrics m{};
+    const int inner  = Scale(L_CARD_INNER);
+    const int row1_y = rc.top + Scale(14);
+    const int field_h = Scale(28);
+    const int x0 = rc.left + inner;
+
+    m.lbl_id  = MakeRect(x0, row1_y, x0 + Scale(24), row1_y + field_h);
+    m.ed_id   = MakeRect(m.lbl_id.right, row1_y, m.lbl_id.right + Scale(152), row1_y + field_h);
+
+    const int del_w = Scale(24);
+    m.btn_del = MakeRect(rc.right - inner - del_w, row1_y + Scale(2),
+                         rc.right - inner, row1_y + Scale(2) + del_w);
+
+    const int port_w = Scale(88);
+    m.ed_port = MakeRect(m.btn_del.left - Scale(10) - port_w, row1_y,
+                         m.btn_del.left - Scale(10), row1_y + field_h);
+    m.lbl_port = MakeRect(m.ed_port.left - Scale(6) - Scale(36), row1_y,
+                          m.ed_port.left - Scale(6), row1_y + field_h);
+
+    m.status_y = rc.top + Scale(52);
+    m.status_h = Scale(20);
+
+    const int btn_y   = rc.top + Scale(80);
+    const int btn_h   = Scale(32);
+    const int btn_gap = Scale(8);
+    int bx = x0;
+    m.btn_server = MakeRect(bx, btn_y, bx + Scale(96), btn_y + btn_h);
+    bx = m.btn_server.right + btn_gap;
+    m.btn_client = MakeRect(bx, btn_y, bx + Scale(96), btn_y + btn_h);
+    bx = m.btn_client.right + btn_gap;
+    m.btn_stop   = MakeRect(bx, btn_y, bx + Scale(76), btn_y + btn_h);
+    return m;
+}
+
 void MoveCtrl(HWND h, int x, int y, int w, int hgt, bool visible) {
     if (!h) return;
     if (!visible) {
@@ -349,6 +398,10 @@ void MoveCtrl(HWND h, int x, int y, int w, int hgt, bool visible) {
     }
     ShowWindow(h, SW_SHOWNOACTIVATE);
     SetWindowPos(h, nullptr, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void MoveCtrlRect(HWND h, const RECT& rc, bool visible) {
+    MoveCtrl(h, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, visible);
 }
 
 void LayoutAll(int width, int height) {
@@ -363,47 +416,51 @@ void LayoutAll(int width, int height) {
     g_client_h = height;
 
     const int pad = Scale(L_PADX);
+    // 内容右边界：所有控件/卡片都对齐到这条线（再往右留给滚动条）
+    int content_right = width - pad - Scale(L_SCROLL_W);
+    if (content_right < pad + Scale(240)) content_right = pad + Scale(240);
+    g_card_view_w = content_right - pad;
 
-    // ---- 顶部 ----
-    int row1_y = Scale(12);
+    // ---- 顶部：第一行 Secret + 随机 ----
+    int row1_y = Scale(14);
     int row1_h = Scale(30);
     int label_w = Scale(56);
     int rand_w  = Scale(88);
+    int gap    = Scale(8);
     int secret_x = pad + label_w;
-    int secret_w = width - secret_x - pad - rand_w - Scale(8);
-    if (secret_w < Scale(80)) secret_w = Scale(80);
-    MoveCtrl(g_edt_secret, secret_x, row1_y, secret_w, row1_h, true);
-    MoveCtrl(g_btn_rand, secret_x + secret_w + Scale(8), row1_y, rand_w, row1_h, true);
+    MoveCtrl(g_edt_secret, secret_x, row1_y, content_right - rand_w - gap - secret_x, row1_h, true);
+    MoveCtrl(g_btn_rand, content_right - rand_w, row1_y, rand_w, row1_h, true);
 
-    int row2_y = Scale(50);
-    int row2_h = Scale(28);
+    // ---- 顶部：第二行 + 新增隧道 / 日志 / 清空 ----
+    int row2_y = Scale(52);
+    int row2_h = Scale(30);
     MoveCtrl(g_btn_add, pad, row2_y, Scale(108), row2_h, true);
-    MoveCtrl(g_btn_log, width - pad - Scale(72), row2_y, Scale(72), row2_h, true);
-    MoveCtrl(g_btn_clear, width - pad - Scale(72) - Scale(8) - Scale(56),
+    MoveCtrl(g_btn_log, content_right - Scale(72), row2_y, Scale(72), row2_h, true);
+    MoveCtrl(g_btn_clear, content_right - Scale(72) - gap - Scale(56),
              row2_y, Scale(56), row2_h, g_show_log);
 
     // ---- 日志区 ----
     int log_h = g_show_log ? Scale(L_LOG_H) : 0;
-    int log_y = height - Scale(10) - log_h;
-    MoveCtrl(g_edt_log, pad, log_y, width - pad * 2 - Scale(L_SCROLL_W), log_h, g_show_log);
+    int log_y = height - Scale(12) - log_h;
+    MoveCtrl(g_edt_log, pad, log_y, content_right - pad, log_h, g_show_log);
 
     // ---- 卡片区 ----
-    int card_top = Scale(L_HDR_H) + Scale(8);
-    int card_bottom = g_show_log ? (log_y - Scale(8)) : (height - Scale(8));
+    int card_top = Scale(L_HDR_H) + Scale(10);
+    int card_bottom = g_show_log ? (log_y - Scale(10)) : (height - Scale(12));
     g_card_top = card_top;
     g_card_bottom = card_bottom;
     g_card_area_h = card_bottom - card_top;
     if (g_card_area_h < Scale(40)) g_card_area_h = Scale(40);
 
-    int card_w = width - pad * 2 - Scale(L_SCROLL_W);
+    int card_w = content_right - pad;
     if (card_w < Scale(240)) card_w = Scale(240);
-    g_card_view_w = card_w;
 
     const int card_h = Scale(L_CARD_H);
-    const int gap    = Scale(L_CARD_GAP);
+    const int card_gap = Scale(L_CARD_GAP);
 
-    int total = static_cast<int>(g_cards.size()) * (card_h + gap);
-    int max_scroll = total - g_card_area_h;
+    int total = static_cast<int>(g_cards.size()) * (card_h + card_gap);
+    int content_h = total > 0 ? total - card_gap : 0;
+    int max_scroll = content_h - g_card_area_h;
     if (max_scroll < 0) max_scroll = 0;
     if (g_scroll > max_scroll) g_scroll = max_scroll;
     if (g_scroll < 0) g_scroll = 0;
@@ -412,46 +469,24 @@ void LayoutAll(int width, int height) {
     si.cbSize = sizeof(si);
     si.fMask  = SIF_RANGE | SIF_PAGE | SIF_POS;
     si.nMin   = 0;
-    si.nMax   = total > 0 ? total - gap : 0;
+    si.nMax   = content_h;
     si.nPage  = static_cast<UINT>(g_card_area_h);
     si.nPos   = g_scroll;
     SetScrollInfo(g_hwnd, SB_VERT, &si, TRUE);
 
-    const int inner = Scale(12);
-    const int field_h = Scale(28);
-    const int btn_h = Scale(30);
-
     for (size_t i = 0; i < g_cards.size(); ++i) {
         Card& c = g_cards[i];
-        int y = card_top + static_cast<int>(i) * (card_h + gap) - g_scroll;
-        c.rc.left   = pad;
-        c.rc.right  = pad + card_w;
-        c.rc.top    = y;
-        c.rc.bottom = y + card_h;
+        int y = card_top + static_cast<int>(i) * (card_h + card_gap) - g_scroll;
+        c.rc = MakeRect(pad, y, pad + card_w, y + card_h);
 
         bool visible = (c.rc.bottom > card_top) && (c.rc.top < card_bottom);
-
-        int cy = y + Scale(14);
-        int id_label_w = Scale(22);
-        int id_w = Scale(150);
-        int port_label_w = Scale(34);
-        int port_w = Scale(88);
-
-        int x = pad + inner;
-        MoveCtrl(c.h_id, x + id_label_w, cy, id_w, field_h, visible);
-        int x2 = x + id_label_w + id_w + Scale(20);
-        MoveCtrl(c.h_port, x2 + port_label_w, cy, port_w, field_h, visible);
-
-        MoveCtrl(c.h_del, pad + card_w - Scale(34), y + Scale(10), Scale(24), Scale(24), visible);
-
-        int by = y + card_h - Scale(12) - btn_h;
-        int bw1 = Scale(92);
-        int bw2 = Scale(92);
-        int bw3 = Scale(72);
-        int bx = pad + inner;
-        MoveCtrl(c.h_server, bx, by, bw1, btn_h, visible);
-        MoveCtrl(c.h_client, bx + bw1 + Scale(8), by, bw2, btn_h, visible);
-        MoveCtrl(c.h_stop,   bx + bw1 + bw2 + Scale(16), by, bw3, btn_h, visible);
+        CardMetrics m = ComputeCardMetrics(c.rc);
+        MoveCtrlRect(c.h_id,  m.ed_id,  visible);
+        MoveCtrlRect(c.h_port, m.ed_port, visible);
+        MoveCtrlRect(c.h_del, m.btn_del, visible);
+        MoveCtrlRect(c.h_server, m.btn_server, visible);
+        MoveCtrlRect(c.h_client, m.btn_client, visible);
+        MoveCtrlRect(c.h_stop,   m.btn_stop,   visible);
     }
 
     InvalidateRect(g_hwnd, nullptr, FALSE);
@@ -524,13 +559,14 @@ void PaintAll(HWND hwnd) {
     RECT hdr_line{0, Scale(L_HDR_H) - 1, w, Scale(L_HDR_H)};
     FillRect(mem, &hdr_line, g_brush_field);
 
-    // 「Secret」标签
-    RECT lbl{pad, Scale(12), pad + Scale(56), Scale(42)};
+    // 「Secret」标签（与第一行编辑框垂直居中对齐）
+    RECT lbl = MakeRect(pad, Scale(14), pad + Scale(56), Scale(44));
     DrawTextIn(mem, L"Secret", lbl, CLR_TEXT_DIM, g_font,
                DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
     // 卡片（裁剪到卡片区，避免滚动时压到顶部/日志区）
     const int radius = Scale(10);
+    const int inner = Scale(L_CARD_INNER);
     int saved_dc = SaveDC(mem);
     IntersectClipRect(mem, 0, g_card_top, w, g_card_bottom);
     for (size_t i = 0; i < g_cards.size(); ++i) {
@@ -546,37 +582,36 @@ void PaintAll(HWND hwnd) {
         }
         FillRoundRect(mem, c.rc, radius, CLR_CARD, border, border_w);
 
-        int cy = c.rc.top + Scale(14);
-        int x = c.rc.left + Scale(12);
+        CardMetrics m = ComputeCardMetrics(c.rc);
 
         // ID / 端口 标签
-        RECT idl{x, cy, x + Scale(22), cy + Scale(28)};
-        DrawTextIn(mem, L"ID", idl, CLR_TEXT_FAINT, g_font_small,
+        DrawTextIn(mem, L"ID", m.lbl_id, CLR_TEXT_FAINT, g_font_small,
                    DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-        int x2 = x + Scale(22) + Scale(150) + Scale(20);
-        RECT pl{x2, cy, x2 + Scale(34), cy + Scale(28)};
-        DrawTextIn(mem, L"端口", pl, CLR_TEXT_FAINT, g_font_small,
-                   DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        DrawTextIn(mem, L"端口", m.lbl_port, CLR_TEXT_FAINT, g_font_small,
+                   DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
 
         // 状态行
-        int sy = c.rc.top + Scale(52);
+        int sy = m.status_y;
         COLORREF dot = CLR_TEXT_FAINT;
         if (c.running) dot = c.failed ? CLR_RED : CLR_GREEN;
 
-        DrawStatusDot(mem, x + Scale(4), sy + Scale(9), Scale(4), dot);
+        int dot_cx = c.rc.left + inner + Scale(5);
+        DrawStatusDot(mem, dot_cx, sy + m.status_h / 2, Scale(4), dot);
 
         std::string status = c.status;
         if (status.empty()) status = "未运行";
         if (c.running && !c.mode.empty()) {
             status = (c.mode == "connect" ? "客户端 · " : "服务端 · ") + status;
         }
-        RECT st{x + Scale(16), sy, c.rc.right - Scale(150), sy + Scale(18)};
+        RECT st = MakeRect(c.rc.left + inner + Scale(18), sy,
+                           c.rc.right - inner - Scale(128), sy + m.status_h);
         DrawTextIn(mem, ToW(status), st,
                    c.running ? CLR_TEXT : CLR_TEXT_DIM, g_font,
                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
         if (!c.traffic.empty()) {
-            RECT tr{c.rc.right - Scale(160), sy, c.rc.right - Scale(44), sy + Scale(18)};
+            RECT tr = MakeRect(c.rc.right - inner - Scale(120), sy,
+                               c.rc.right - inner, sy + m.status_h);
             DrawTextIn(mem, ToW(c.traffic), tr, CLR_TEXT_FAINT, g_font_small,
                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         }
@@ -585,7 +620,8 @@ void PaintAll(HWND hwnd) {
     // 空状态
     RestoreDC(mem, saved_dc);
     if (g_cards.empty()) {
-        RECT empty{pad, Scale(L_HDR_H) + Scale(40), w - pad, Scale(L_HDR_H) + Scale(80)};
+        RECT empty = MakeRect(pad, Scale(L_HDR_H) + Scale(40),
+                              w - pad - Scale(L_SCROLL_W), Scale(L_HDR_H) + Scale(80));
         DrawTextIn(mem, L"还没有隧道。点上方「+ 新增隧道」开始。", empty, CLR_TEXT_FAINT,
                    g_font, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
@@ -915,7 +951,7 @@ void AddCard() {
     // 滚到最底部并聚焦新卡片的端口框
     if (!g_cards.empty()) {
         int card_h = Scale(L_CARD_H) + Scale(L_CARD_GAP);
-        int total = static_cast<int>(g_cards.size()) * card_h;
+        int total = static_cast<int>(g_cards.size()) * card_h - Scale(L_CARD_GAP);
         g_scroll = std::max(0, total - g_card_area_h);
         RECT rc{};
         GetClientRect(g_hwnd, &rc);
@@ -1222,7 +1258,7 @@ int RunGuiMain(HINSTANCE hInstance, int nCmdShow) {
     HWND hwnd = CreateWindowExW(
         0, kClassName, L"p2ptun 穿透管理器",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
-        CW_USEDEFAULT, CW_USEDEFAULT, Scale(600), Scale(720),
+        CW_USEDEFAULT, CW_USEDEFAULT, Scale(600), Scale(560),
         nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) return 1;
 
