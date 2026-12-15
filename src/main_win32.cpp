@@ -678,7 +678,7 @@ void PaintCards(HWND hwnd) {
         DrawStatusDot(mem, dot_cx, sy + m.status_h / 2, Scale(4), dot);
 
         std::string status = c.status;
-        if (status.empty()) status = "未运行";
+        if (status.empty()) status = "已停止";
         if (c.running && !c.mode.empty()) {
             status = (c.mode == "connect" ? "客户端 · " : "服务端 · ") + status;
         }
@@ -750,9 +750,10 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
                 fg = RGB(255, 255, 255);
                 border = bg;
             } else {
-                bg = pressed ? CLR_PRIMARY_D : CLR_PRIMARY;
-                fg = RGB(255, 255, 255);
-                border = bg;
+                // 未运行时不预选「服务端」，保持中性按钮外观
+                bg = pressed ? RGB(0xEC, 0xEE, 0xF1) : RGB(255, 255, 255);
+                fg = CLR_TEXT;
+                border = CLR_GRAY_LINE;
             }
             break;
         }
@@ -773,10 +774,11 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
         case CS_STOP: {
             text = L"停止";
             if (!card || !card->running) {
-                bg = CLR_GRAY_BTN;
-                fg = CLR_TEXT_FAINT;
-                border = CLR_GRAY_BTN;
-                disabled = true;
+                // 停止状态本身就是当前状态：高亮「停止」，不用禁用灰
+                bg = CLR_PRIMARY;
+                fg = RGB(255, 255, 255);
+                border = CLR_PRIMARY;
+                disabled = false;
             } else {
                 bg = pressed ? CLR_RED_D : CLR_RED;
                 fg = RGB(255, 255, 255);
@@ -878,8 +880,8 @@ void RefreshStatuses() {
         bool run = rows[i].running;
         bool failed = (rows[i].status_text.find("异常") != std::string::npos);
         std::string st = StripEmoji(rows[i].status_text);
-        if (st.empty()) st = run ? "运行中" : "未运行";
-        if (st == "已停止") st = "未运行";
+        if (st.empty()) st = run ? "运行中" : "已停止";
+        if (st == "未运行") st = "已停止";
         std::string tr = rows[i].traffic_text;
         std::string md = rows[i].mode;
 
