@@ -89,7 +89,7 @@ const COLORREF CLR_GRAY_LINE = RGB(0xD5, 0xD9, 0xDE);
 // ---------------------------------------------------------------------------
 constexpr int L_PADX      = 16;
 constexpr int L_HDR_H     = 56;
-constexpr int L_CARD_H    = 158;
+constexpr int L_CARD_H    = 170;
 constexpr int L_CARD_GAP  = 10;
 constexpr int L_CARD_INNER = 16;
 constexpr int L_LOG_H     = 132;
@@ -364,37 +364,45 @@ struct CardMetrics {
 };
 
 // 卡片内部几何：输入框坐标相对卡片视口子窗口；卡片坐标即视口坐标（已含滚动偏移）
+// 统一表单网格：左标签列固定 48px + 8px 间距；输入框高 30px；行距 8px
 CardMetrics ComputeCardMetrics(const RECT& rc) {
     CardMetrics m{};
-    const int inner   = Scale(L_CARD_INNER);
-    const int row1_y  = rc.top + Scale(14);
-    const int field_h = Scale(28);
-    const int x0      = rc.left + inner;
-    const int right   = rc.right - inner;
+    const int inner     = Scale(L_CARD_INNER);
+    const int row1_y    = rc.top + Scale(14);
+    const int field_h   = Scale(30);
+    const int label_w   = Scale(48);
+    const int label_gap = Scale(8);
+    const int x0        = rc.left + inner;
+    const int right     = rc.right - inner;
+    const int field_x   = x0 + label_w + label_gap;
 
-    m.lbl_id  = MakeRect(x0, row1_y, x0 + Scale(24), row1_y + field_h);
-    m.ed_id   = MakeRect(m.lbl_id.right, row1_y, m.lbl_id.right + Scale(132), row1_y + field_h);
+    // 第一行：ID 输入框（弹性宽度）+ 端口 + 删除
+    m.lbl_id = MakeRect(x0, row1_y, x0 + label_w, row1_y + field_h);
 
-    const int del_w = Scale(24);
-    m.btn_del = MakeRect(right - del_w, row1_y + Scale(2), right, row1_y + Scale(2) + del_w);
+    const int del_w = Scale(28);
+    const int del_y = row1_y + (field_h - del_w) / 2;
+    m.btn_del = MakeRect(right - del_w, del_y, right, del_y + del_w);
 
     const int port_w = Scale(84);
-    m.ed_port = MakeRect(m.btn_del.left - Scale(10) - port_w, row1_y,
-                         m.btn_del.left - Scale(10), row1_y + field_h);
-    m.lbl_port = MakeRect(m.ed_port.left - Scale(6) - Scale(36), row1_y,
-                          m.ed_port.left - Scale(6), row1_y + field_h);
+    m.ed_port = MakeRect(m.btn_del.left - Scale(8) - port_w, row1_y,
+                         m.btn_del.left - Scale(8), row1_y + field_h);
+    m.lbl_port = MakeRect(m.ed_port.left - label_gap - Scale(36), row1_y,
+                          m.ed_port.left - label_gap, row1_y + field_h);
+    m.ed_id = MakeRect(field_x, row1_y, m.lbl_port.left - Scale(14), row1_y + field_h);
 
     // 第二行：Secret + 随机
-    const int row2_y = row1_y + Scale(36);
-    m.lbl_secret = MakeRect(x0, row2_y, x0 + Scale(46), row2_y + field_h);
-    const int rand_w = Scale(56);
+    const int row2_y = row1_y + field_h + Scale(8);
+    m.lbl_secret = MakeRect(x0, row2_y, x0 + label_w, row2_y + field_h);
+    const int rand_w = Scale(64);
     m.btn_rand = MakeRect(right - rand_w, row2_y, right, row2_y + field_h);
-    m.ed_secret = MakeRect(m.lbl_secret.right, row2_y, m.btn_rand.left - Scale(8), row2_y + field_h);
+    m.ed_secret = MakeRect(field_x, row2_y, m.btn_rand.left - label_gap, row2_y + field_h);
 
-    m.status_y = rc.top + Scale(86);
+    // 状态行
+    m.status_y = row2_y + field_h + Scale(10);
     m.status_h = Scale(20);
 
-    const int btn_y   = rc.top + Scale(114);
+    // 按钮行
+    const int btn_y   = m.status_y + m.status_h + Scale(10);
     const int btn_h   = Scale(32);
     const int btn_gap = Scale(8);
     int bx = x0;
@@ -649,12 +657,16 @@ void PaintCards(HWND hwnd) {
 
         CardMetrics m = ComputeCardMetrics(c.rc);
 
-        // 标签（ID / 端口 / Secret）
-        DrawTextIn(mem, L"ID", m.lbl_id, CLR_TEXT_FAINT, g_font_small,
+        // 标签（ID / 端口 / Secret）：与输入框内文字基线对齐（上移 2px 抵消 EDIT 控件内部行高差）
+        RECT lid = m.lbl_id, lport = m.lbl_port, lsec = m.lbl_secret;
+        lid.top -= Scale(2);    lid.bottom -= Scale(2);
+        lport.top -= Scale(2);  lport.bottom -= Scale(2);
+        lsec.top -= Scale(2);   lsec.bottom -= Scale(2);
+        DrawTextIn(mem, L"ID", lid, CLR_TEXT_DIM, g_font_small,
                    DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-        DrawTextIn(mem, L"端口", m.lbl_port, CLR_TEXT_FAINT, g_font_small,
+        DrawTextIn(mem, L"端口", lport, CLR_TEXT_DIM, g_font_small,
                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
-        DrawTextIn(mem, L"Secret", m.lbl_secret, CLR_TEXT_FAINT, g_font_small,
+        DrawTextIn(mem, L"Secret", lsec, CLR_TEXT_DIM, g_font_small,
                    DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
         // 状态行
@@ -662,7 +674,7 @@ void PaintCards(HWND hwnd) {
         COLORREF dot = CLR_TEXT_FAINT;
         if (c.running) dot = c.failed ? CLR_RED : CLR_GREEN;
 
-        int dot_cx = c.rc.left + inner + Scale(5);
+        int dot_cx = c.rc.left + inner + Scale(4);
         DrawStatusDot(mem, dot_cx, sy + m.status_h / 2, Scale(4), dot);
 
         std::string status = c.status;
@@ -670,7 +682,7 @@ void PaintCards(HWND hwnd) {
         if (c.running && !c.mode.empty()) {
             status = (c.mode == "connect" ? "客户端 · " : "服务端 · ") + status;
         }
-        RECT st = MakeRect(c.rc.left + inner + Scale(18), sy,
+        RECT st = MakeRect(c.rc.left + inner + Scale(16), sy,
                            c.rc.right - inner - Scale(128), sy + m.status_h);
         DrawTextIn(mem, ToW(status), st,
                    c.running ? CLR_TEXT : CLR_TEXT_DIM, g_font,
