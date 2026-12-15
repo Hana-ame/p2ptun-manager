@@ -44,8 +44,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // 控件 ID
 // ---------------------------------------------------------------------------
-constexpr int IDC_EDT_SECRET    = 1001;
-constexpr int IDC_BTN_RAND_SEC  = 1002;
 constexpr int IDC_BTN_ADD       = 1003;
 constexpr int IDC_BTN_LOG       = 1004;
 constexpr int IDC_EDT_LOG       = 1005;
@@ -57,6 +55,8 @@ constexpr int CARD_STRIDE = 8;
 enum CardSlot : int {
     CS_ID = 0,
     CS_PORT,
+    CS_SECRET,
+    CS_RAND,
     CS_SERVER,
     CS_CLIENT,
     CS_STOP,
@@ -88,8 +88,8 @@ const COLORREF CLR_GRAY_LINE = RGB(0xD5, 0xD9, 0xDE);
 // 布局常量（96-DPI 基准）
 // ---------------------------------------------------------------------------
 constexpr int L_PADX      = 16;
-constexpr int L_HDR_H     = 94;
-constexpr int L_CARD_H    = 124;
+constexpr int L_HDR_H     = 56;
+constexpr int L_CARD_H    = 158;
 constexpr int L_CARD_GAP  = 10;
 constexpr int L_CARD_INNER = 16;
 constexpr int L_LOG_H     = 132;
@@ -101,8 +101,7 @@ constexpr int L_SCROLL_W  = 16;
 int g_dpi = 96;
 
 HWND g_hwnd        = nullptr;
-HWND g_edt_secret  = nullptr;
-HWND g_btn_rand    = nullptr;
+HWND g_card_view   = nullptr;   // 卡片视口子窗口：卡片/控件都在它里面，由系统按视口自动裁剪
 HWND g_btn_add     = nullptr;
 HWND g_btn_log     = nullptr;
 HWND g_edt_log     = nullptr;
@@ -128,6 +127,8 @@ struct Card {
     std::string traffic;
     HWND h_id     = nullptr;
     HWND h_port   = nullptr;
+    HWND h_secret = nullptr;
+    HWND h_rand   = nullptr;
     HWND h_server = nullptr;
     HWND h_client = nullptr;
     HWND h_stop   = nullptr;
@@ -298,7 +299,8 @@ HWND MakeButton(HWND parent, int id, const std::wstring& text) {
 // ---------------------------------------------------------------------------
 void DestroyCards() {
     for (auto& c : g_cards) {
-        HWND hs[6] = {c.h_id, c.h_port, c.h_server, c.h_client, c.h_stop, c.h_del};
+        HWND hs[8] = {c.h_id, c.h_port, c.h_secret, c.h_rand,
+                      c.h_server, c.h_client, c.h_stop, c.h_del};
         for (HWND h : hs) {
             if (h) DestroyWindow(h);
         }
@@ -311,6 +313,7 @@ void LayoutAll(int width, int height);
 void BuildCards() {
     DestroyCards();
     if (!g_mgr) return;
+    HWND parent = g_card_view ? g_card_view : g_hwnd;
     p2ptun::AppConfig cfg = g_mgr->GetConfig();
 
     int index = 0;
@@ -320,12 +323,15 @@ void BuildCards() {
         c.mode = r.mode.empty() ? "expose" : r.mode;
 
         int base_id = CARD_BASE + index * CARD_STRIDE;
-        c.h_id     = MakeEdit(g_hwnd, base_id + CS_ID, r.id);
-        c.h_port   = MakeEdit(g_hwnd, base_id + CS_PORT, p2ptun::ExtractPortOnly(r.port));
-        c.h_server = MakeButton(g_hwnd, base_id + CS_SERVER, L"服务端");
-        c.h_client = MakeButton(g_hwnd, base_id + CS_CLIENT, L"客户端");
-        c.h_stop   = MakeButton(g_hwnd, base_id + CS_STOP, L"停止");
-        c.h_del    = MakeButton(g_hwnd, base_id + CS_DEL, L"×");
+        c.h_id     = MakeEdit(parent, base_id + CS_ID, r.id);
+        c.h_port   = MakeEdit(parent, base_id + CS_PORT, p2ptun::ExtractPortOnly(r.port));
+        c.h_secret = MakeEdit(parent, base_id + CS_SECRET,
+                              r.secret.empty() ? cfg.default_secret : r.secret);
+        c.h_rand   = MakeButton(parent, base_id + CS_RAND, L"随机");
+        c.h_server = MakeButton(parent, base_id + CS_SERVER, L"服务端");
+        c.h_client = MakeButton(parent, base_id + CS_CLIENT, L"客户端");
+        c.h_stop   = MakeButton(parent, base_id + CS_STOP, L"停止");
+        c.h_del    = MakeButton(parent, base_id + CS_DEL, L"×");
         EnableWindow(c.h_stop, FALSE);
 
         g_cards.push_back(c);
@@ -336,7 +342,8 @@ void BuildCards() {
     RECT rc{};
     GetClientRect(g_hwnd, &rc);
     LayoutAll(rc.right, rc.bottom);
-    InvalidateRect(g_hwnd, nullptr, TRUE);
+    if (g_card_view) InvalidateRect(g_card_view, nullptr, FALSE);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------------------
@@ -350,35 +357,44 @@ RECT MakeRect(int l, int t, int r, int b) {
 
 struct CardMetrics {
     RECT lbl_id, ed_id, lbl_port, ed_port, btn_del;
+    RECT lbl_secret, ed_secret, btn_rand;
     int status_y = 0;
     int status_h = 0;
     RECT btn_server, btn_client, btn_stop;
 };
 
+// 卡片内部几何：输入框坐标相对卡片视口子窗口；卡片坐标即视口坐标（已含滚动偏移）
 CardMetrics ComputeCardMetrics(const RECT& rc) {
     CardMetrics m{};
-    const int inner  = Scale(L_CARD_INNER);
-    const int row1_y = rc.top + Scale(14);
+    const int inner   = Scale(L_CARD_INNER);
+    const int row1_y  = rc.top + Scale(14);
     const int field_h = Scale(28);
-    const int x0 = rc.left + inner;
+    const int x0      = rc.left + inner;
+    const int right   = rc.right - inner;
 
     m.lbl_id  = MakeRect(x0, row1_y, x0 + Scale(24), row1_y + field_h);
-    m.ed_id   = MakeRect(m.lbl_id.right, row1_y, m.lbl_id.right + Scale(152), row1_y + field_h);
+    m.ed_id   = MakeRect(m.lbl_id.right, row1_y, m.lbl_id.right + Scale(132), row1_y + field_h);
 
     const int del_w = Scale(24);
-    m.btn_del = MakeRect(rc.right - inner - del_w, row1_y + Scale(2),
-                         rc.right - inner, row1_y + Scale(2) + del_w);
+    m.btn_del = MakeRect(right - del_w, row1_y + Scale(2), right, row1_y + Scale(2) + del_w);
 
-    const int port_w = Scale(88);
+    const int port_w = Scale(84);
     m.ed_port = MakeRect(m.btn_del.left - Scale(10) - port_w, row1_y,
                          m.btn_del.left - Scale(10), row1_y + field_h);
     m.lbl_port = MakeRect(m.ed_port.left - Scale(6) - Scale(36), row1_y,
                           m.ed_port.left - Scale(6), row1_y + field_h);
 
-    m.status_y = rc.top + Scale(52);
+    // 第二行：Secret + 随机
+    const int row2_y = row1_y + Scale(36);
+    m.lbl_secret = MakeRect(x0, row2_y, x0 + Scale(46), row2_y + field_h);
+    const int rand_w = Scale(56);
+    m.btn_rand = MakeRect(right - rand_w, row2_y, right, row2_y + field_h);
+    m.ed_secret = MakeRect(m.lbl_secret.right, row2_y, m.btn_rand.left - Scale(8), row2_y + field_h);
+
+    m.status_y = rc.top + Scale(86);
     m.status_h = Scale(20);
 
-    const int btn_y   = rc.top + Scale(80);
+    const int btn_y   = rc.top + Scale(114);
     const int btn_h   = Scale(32);
     const int btn_gap = Scale(8);
     int bx = x0;
@@ -393,10 +409,10 @@ CardMetrics ComputeCardMetrics(const RECT& rc) {
 void MoveCtrl(HWND h, int x, int y, int w, int hgt, bool visible) {
     if (!h) return;
     if (!visible) {
-        ShowWindow(h, SW_HIDE);
+        if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
         return;
     }
-    ShowWindow(h, SW_SHOWNOACTIVATE);
+    if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
     SetWindowPos(h, nullptr, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -418,42 +434,37 @@ void LayoutAll(int width, int height) {
     const int pad = Scale(L_PADX);
     // 内容右边界：所有控件/卡片都对齐到这条线（再往右留给滚动条）
     int content_right = width - pad - Scale(L_SCROLL_W);
-    if (content_right < pad + Scale(240)) content_right = pad + Scale(240);
+    if (content_right < pad + Scale(360)) content_right = pad + Scale(360);
     g_card_view_w = content_right - pad;
 
-    // ---- 顶部：第一行 Secret + 随机 ----
-    int row1_y = Scale(14);
-    int row1_h = Scale(30);
-    int label_w = Scale(56);
-    int rand_w  = Scale(88);
-    int gap    = Scale(8);
-    int secret_x = pad + label_w;
-    MoveCtrl(g_edt_secret, secret_x, row1_y, content_right - rand_w - gap - secret_x, row1_h, true);
-    MoveCtrl(g_btn_rand, content_right - rand_w, row1_y, rand_w, row1_h, true);
-
-    // ---- 顶部：第二行 + 新增隧道 / 日志 / 清空 ----
-    int row2_y = Scale(52);
-    int row2_h = Scale(30);
-    MoveCtrl(g_btn_add, pad, row2_y, Scale(108), row2_h, true);
-    MoveCtrl(g_btn_log, content_right - Scale(72), row2_y, Scale(72), row2_h, true);
+    // ---- 顶部：一行按钮（+ 新增隧道 … 清空 / 日志）----
+    int row_y = Scale(13);
+    int row_h = Scale(30);
+    int gap   = Scale(8);
+    MoveCtrl(g_btn_add, pad, row_y, Scale(112), row_h, true);
+    MoveCtrl(g_btn_log, content_right - Scale(72), row_y, Scale(72), row_h, true);
     MoveCtrl(g_btn_clear, content_right - Scale(72) - gap - Scale(56),
-             row2_y, Scale(56), row2_h, g_show_log);
+             row_y, Scale(56), row_h, g_show_log);
 
     // ---- 日志区 ----
     int log_h = g_show_log ? Scale(L_LOG_H) : 0;
     int log_y = height - Scale(12) - log_h;
     MoveCtrl(g_edt_log, pad, log_y, content_right - pad, log_h, g_show_log);
 
-    // ---- 卡片区 ----
-    int card_top = Scale(L_HDR_H) + Scale(10);
+    // ---- 卡片视口 ----
+    int card_top = Scale(L_HDR_H) + Scale(8);
     int card_bottom = g_show_log ? (log_y - Scale(10)) : (height - Scale(12));
     g_card_top = card_top;
     g_card_bottom = card_bottom;
     g_card_area_h = card_bottom - card_top;
     if (g_card_area_h < Scale(40)) g_card_area_h = Scale(40);
 
+    if (g_card_view) {
+        MoveWindow(g_card_view, 0, card_top, width, g_card_area_h, TRUE);
+    }
+
     int card_w = content_right - pad;
-    if (card_w < Scale(240)) card_w = Scale(240);
+    if (card_w < Scale(360)) card_w = Scale(360);
 
     const int card_h = Scale(L_CARD_H);
     const int card_gap = Scale(L_CARD_GAP);
@@ -474,21 +485,25 @@ void LayoutAll(int width, int height) {
     si.nPos   = g_scroll;
     SetScrollInfo(g_hwnd, SB_VERT, &si, TRUE);
 
+    // 卡片坐标 = 视口子窗口客户区坐标（滚动偏移已扣除）
     for (size_t i = 0; i < g_cards.size(); ++i) {
         Card& c = g_cards[i];
-        int y = card_top + static_cast<int>(i) * (card_h + card_gap) - g_scroll;
+        int y = static_cast<int>(i) * (card_h + card_gap) - g_scroll;
         c.rc = MakeRect(pad, y, pad + card_w, y + card_h);
 
-        bool visible = (c.rc.bottom > card_top) && (c.rc.top < card_bottom);
+        bool visible = (c.rc.bottom > 0) && (c.rc.top < g_card_area_h);
         CardMetrics m = ComputeCardMetrics(c.rc);
-        MoveCtrlRect(c.h_id,  m.ed_id,  visible);
-        MoveCtrlRect(c.h_port, m.ed_port, visible);
-        MoveCtrlRect(c.h_del, m.btn_del, visible);
+        MoveCtrlRect(c.h_id,     m.ed_id,      visible);
+        MoveCtrlRect(c.h_port,   m.ed_port,    visible);
+        MoveCtrlRect(c.h_secret, m.ed_secret,  visible);
+        MoveCtrlRect(c.h_rand,   m.btn_rand,   visible);
+        MoveCtrlRect(c.h_del,    m.btn_del,    visible);
         MoveCtrlRect(c.h_server, m.btn_server, visible);
         MoveCtrlRect(c.h_client, m.btn_client, visible);
         MoveCtrlRect(c.h_stop,   m.btn_stop,   visible);
     }
 
+    if (g_card_view) InvalidateRect(g_card_view, nullptr, FALSE);
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -527,6 +542,7 @@ void DrawStatusDot(HDC hdc, int cx, int cy, int r, COLORREF color) {
     DeleteObject(pen);
 }
 
+// 主窗口只负责顶部 header（卡片、日志、顶部按钮各自是独立子窗口，互不覆盖）
 void PaintAll(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -539,10 +555,6 @@ void PaintAll(HWND hwnd) {
         EndPaint(hwnd, &ps);
         return;
     }
-    if (g_card_bottom <= g_card_top) {
-        g_card_top = Scale(L_HDR_H);
-        g_card_bottom = h;
-    }
 
     HDC mem = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
@@ -551,28 +563,47 @@ void PaintAll(HWND hwnd) {
     // 背景
     FillRect(mem, &client, g_brush_bg);
 
-    const int pad = Scale(L_PADX);
-
     // 顶部白底 + 分隔线
     RECT hdr{0, 0, w, Scale(L_HDR_H)};
     FillRect(mem, &hdr, g_brush_card);
     RECT hdr_line{0, Scale(L_HDR_H) - 1, w, Scale(L_HDR_H)};
     FillRect(mem, &hdr_line, g_brush_field);
 
-    // 「Secret」标签（与第一行编辑框垂直居中对齐）
-    RECT lbl = MakeRect(pad, Scale(14), pad + Scale(56), Scale(44));
-    DrawTextIn(mem, L"Secret", lbl, CLR_TEXT_DIM, g_font,
-               DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
 
-    // 卡片（裁剪到卡片区，避免滚动时压到顶部/日志区）
+// 卡片视口子窗口：只画卡片区，子窗口（输入框/按钮）由系统按视口自动裁剪，
+// 滚动/拖动/缩放时不会溢到 header 或日志区。
+void PaintCards(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    int w = client.right;
+    int h = client.bottom;
+    if (w <= 0 || h <= 0) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    FillRect(mem, &client, g_brush_bg);
+
+    const int pad    = Scale(L_PADX);
     const int radius = Scale(10);
-    const int inner = Scale(L_CARD_INNER);
-    int saved_dc = SaveDC(mem);
-    IntersectClipRect(mem, 0, g_card_top, w, g_card_bottom);
+    const int inner  = Scale(L_CARD_INNER);
     for (size_t i = 0; i < g_cards.size(); ++i) {
         const Card& c = g_cards[i];
-        if (c.rc.bottom <= g_card_top) continue;
-        if (c.rc.top >= g_card_bottom) continue;
+        if (c.rc.bottom <= 0) continue;
+        if (c.rc.top >= h) continue;
 
         COLORREF border = CLR_CARD_LINE;
         int border_w = 1;
@@ -584,11 +615,13 @@ void PaintAll(HWND hwnd) {
 
         CardMetrics m = ComputeCardMetrics(c.rc);
 
-        // ID / 端口 标签
+        // 标签（ID / 端口 / Secret）
         DrawTextIn(mem, L"ID", m.lbl_id, CLR_TEXT_FAINT, g_font_small,
                    DT_SINGLELINE | DT_VCENTER | DT_LEFT);
         DrawTextIn(mem, L"端口", m.lbl_port, CLR_TEXT_FAINT, g_font_small,
                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        DrawTextIn(mem, L"Secret", m.lbl_secret, CLR_TEXT_FAINT, g_font_small,
+                   DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
         // 状态行
         int sy = m.status_y;
@@ -618,10 +651,8 @@ void PaintAll(HWND hwnd) {
     }
 
     // 空状态
-    RestoreDC(mem, saved_dc);
     if (g_cards.empty()) {
-        RECT empty = MakeRect(pad, Scale(L_HDR_H) + Scale(40),
-                              w - pad - Scale(L_SCROLL_W), Scale(L_HDR_H) + Scale(80));
+        RECT empty = MakeRect(pad, Scale(40), w - pad - Scale(L_SCROLL_W), Scale(80));
         DrawTextIn(mem, L"还没有隧道。点上方「+ 新增隧道」开始。", empty, CLR_TEXT_FAINT,
                    g_font, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
@@ -631,6 +662,7 @@ void PaintAll(HWND hwnd) {
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+    (void)inner;
 }
 
 // ---------------------------------------------------------------------------
@@ -706,6 +738,13 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
             }
             break;
         }
+        case CS_RAND: {
+            text = L"随机";
+            bg = pressed ? RGB(0xE6, 0xE9, 0xED) : RGB(0xFF, 0xFF, 0xFF);
+            fg = CLR_TEXT_DIM;
+            border = CLR_GRAY_LINE;
+            break;
+        }
         case CS_DEL: {
             text = L"×";
             fill_background_transparent = true;
@@ -731,10 +770,9 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
         }
     }
 
-    // 顶部次级按钮文字（随机 / 日志 / 清空）
+    // 顶部次级按钮文字（日志 / 清空）
     if (slot < 0) {
-        if (id == IDC_BTN_RAND_SEC) text = L"随机";
-        else if (id == IDC_BTN_LOG) text = g_show_log ? L"收起日志" : L"日志";
+        if (id == IDC_BTN_LOG) text = g_show_log ? L"收起日志" : L"日志";
         else if (id == IDC_BTN_CLEAR_LOG) text = L"清空";
     }
 
@@ -778,32 +816,6 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
 // ---------------------------------------------------------------------------
 // 配置操作
 // ---------------------------------------------------------------------------
-std::string CurrentSecret() {
-    return GetCtrlTextU8(g_edt_secret);
-}
-
-void SaveSecretToConfig() {
-    if (!g_mgr) return;
-    std::string secret = CurrentSecret();
-    if (secret.empty()) return;
-    p2ptun::AppConfig cfg = g_mgr->GetConfig();
-    if (cfg.default_secret == secret) return;
-    // v1.3 版 GUI 会把「每卡独立 secret」显式写进配置；这里把仍等于旧全局 secret 的
-    // 规则 secret 清空，让它们继续继承新的全局 secret（真正独立的覆盖值保留）。
-    std::string old_secret = p2ptun::Trim(cfg.default_secret);
-    for (const auto& r : cfg.tunnels) {
-        if (p2ptun::Trim(r.secret) == old_secret) {
-            p2ptun::TunnelRule nr = r;
-            nr.secret.clear();
-            std::string oid, ierr;
-            g_mgr->AddOrUpdateRule(nr, false, oid, ierr);
-        }
-    }
-    std::string err;
-    g_mgr->UpdateGlobalSettings(cfg.p2ptun_path, secret, cfg.default_proto,
-                                cfg.default_bandwidth, cfg.minimize_to_tray, err);
-}
-
 void RefreshStatuses() {
     if (!g_mgr || !g_hwnd) return;
     std::vector<p2ptun::TunnelRowView> rows = g_mgr->GetRowViews();
@@ -842,6 +854,7 @@ void RefreshStatuses() {
         RECT rc{};
         GetClientRect(g_hwnd, &rc);
         InvalidateRect(g_hwnd, &rc, FALSE);
+        if (g_card_view) InvalidateRect(g_card_view, nullptr, FALSE);
     }
 }
 
@@ -854,6 +867,7 @@ bool ApplyCardToConfig(size_t index, p2ptun::TunnelRule& out_rule, std::string& 
     Card& c = g_cards[index];
     std::string new_id = GetCtrlTextU8(c.h_id);
     std::string port   = GetCtrlTextU8(c.h_port);
+    std::string secret = GetCtrlTextU8(c.h_secret);
 
     if (new_id.empty()) {
         out_err = "隧道 ID 不能为空";
@@ -871,11 +885,16 @@ bool ApplyCardToConfig(size_t index, p2ptun::TunnelRule& out_rule, std::string& 
         if (r.id == c.id) { rule = r; found = true; break; }
     }
     if (!found) rule = p2ptun::TunnelRule{};
+    if (secret.empty()) {
+        secret = p2ptun::GenerateRandomSecret();
+        SetCtrlTextU8(c.h_secret, secret);
+    }
 
     std::string old_id = rule.id.empty() ? c.id : rule.id;
-    rule.id   = new_id;
-    rule.name = new_id;
-    rule.port = port;
+    rule.id     = new_id;
+    rule.name   = new_id;
+    rule.port   = port;
+    rule.secret = secret;
 
     std::string out_id;
     if (!g_mgr->AddOrUpdateRule(rule, false, out_id, out_err)) {
@@ -889,12 +908,12 @@ bool ApplyCardToConfig(size_t index, p2ptun::TunnelRule& out_rule, std::string& 
     out_rule = rule;
     out_rule.id = out_id;
     out_rule.name = out_id;
+    out_rule.secret = secret;
     return true;
 }
 
 void StartCard(size_t index, const char* mode) {
     if (!g_mgr || index >= g_cards.size()) return;
-    SaveSecretToConfig();
 
     p2ptun::TunnelRule rule;
     std::string err;
@@ -936,10 +955,11 @@ void DeleteCard(size_t index) {
 void AddCard() {
     if (!g_mgr) return;
     p2ptun::TunnelRule rule;
-    rule.id   = p2ptun::GenerateRandomTunnelId();
-    rule.name = rule.id;
-    rule.port = "3389";
-    rule.mode = "expose";
+    rule.id     = p2ptun::GenerateRandomTunnelId();
+    rule.name   = rule.id;
+    rule.port   = "3389";
+    rule.secret = p2ptun::GenerateRandomSecret();
+    rule.mode   = "expose";
 
     std::string out_id, err;
     if (!g_mgr->AddOrUpdateRule(rule, false, out_id, err)) {
@@ -998,6 +1018,12 @@ void HandleCommand(HWND hwnd, int id, int notify_code) {
         if (notify_code != BN_CLICKED) return;
 
         switch (slot) {
+            case CS_RAND: {
+                Card& c = g_cards[static_cast<size_t>(index)];
+                SetCtrlTextU8(c.h_secret, p2ptun::GenerateRandomSecret());
+                SendMessageW(c.h_secret, EM_SETSEL, 0, -1);
+                return;
+            }
             case CS_SERVER: StartCard(static_cast<size_t>(index), "expose");  break;
             case CS_CLIENT: StartCard(static_cast<size_t>(index), "connect"); break;
             case CS_STOP:   StopCard(static_cast<size_t>(index));             break;
@@ -1011,12 +1037,6 @@ void HandleCommand(HWND hwnd, int id, int notify_code) {
         case IDC_BTN_ADD:
             if (notify_code == BN_CLICKED) AddCard();
             break;
-        case IDC_BTN_RAND_SEC:
-            if (notify_code == BN_CLICKED) {
-                SetCtrlTextU8(g_edt_secret, p2ptun::GenerateRandomSecret());
-                SaveSecretToConfig();
-            }
-            break;
         case IDC_BTN_LOG:
             if (notify_code == BN_CLICKED) ToggleLog();
             break;
@@ -1026,12 +1046,45 @@ void HandleCommand(HWND hwnd, int id, int notify_code) {
                 if (g_edt_log) SetWindowTextW(g_edt_log, L"");
             }
             break;
-        case IDC_EDT_SECRET:
-            if (notify_code == EN_KILLFOCUS) SaveSecretToConfig();
-            break;
         default:
             break;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 卡片视口子窗口过程
+// ---------------------------------------------------------------------------
+LRESULT CALLBACK CardViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            PaintCards(hwnd);
+            return 0;
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (dis) DrawOwnButton(dis);
+            return TRUE;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, CLR_TEXT);
+            SetBkColor(hdc, CLR_FIELD);
+            return reinterpret_cast<LRESULT>(g_brush_field);
+        }
+        case WM_COMMAND:
+            if (g_hwnd) SendMessageW(g_hwnd, WM_COMMAND, wParam, lParam);
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (g_hwnd) return SendMessageW(g_hwnd, WM_MOUSEWHEEL, wParam, lParam);
+            return 0;
+        case WM_SIZE:
+        case WM_MOVE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,8 +1097,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             UpdateDpiFromWindow(hwnd);
             CreateUiResources();
 
-            g_edt_secret = MakeEdit(hwnd, IDC_EDT_SECRET, "");
-            g_btn_rand   = MakeButton(hwnd, IDC_BTN_RAND_SEC, L"随机");
+            g_card_view = CreateWindowExW(
+                0, L"P2PTunCardViewClass", L"",
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0, 0, 10, 10, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (!g_card_view) return -1;
+
             g_btn_add    = MakeButton(hwnd, IDC_BTN_ADD, L"+ 新增隧道");
             g_btn_log    = MakeButton(hwnd, IDC_BTN_LOG, L"日志");
             g_edt_log    = CreateWindowExW(
@@ -1059,9 +1116,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
             g_btn_clear = MakeButton(hwnd, IDC_BTN_CLEAR_LOG, L"清空");
 
-            if (g_mgr) {
-                SetCtrlTextU8(g_edt_secret, g_mgr->GetConfig().default_secret);
-            }
             BuildCards();
             return 0;
         }
@@ -1072,12 +1126,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             CreateUiResources();
             // 重新给所有控件换字体
             for (auto& c : g_cards) {
-                HWND hs[6] = {c.h_id, c.h_port, c.h_server, c.h_client, c.h_stop, c.h_del};
+                HWND hs[8] = {c.h_id, c.h_port, c.h_secret, c.h_rand,
+                              c.h_server, c.h_client, c.h_stop, c.h_del};
                 for (HWND h : hs) {
                     if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
                 }
             }
-            HWND tops[4] = {g_edt_secret, g_btn_rand, g_btn_add, g_btn_log};
+            HWND tops[3] = {g_btn_add, g_btn_log, g_btn_clear};
             for (HWND h : tops) {
                 if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
             }
@@ -1099,6 +1154,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (wParam != SIZE_MINIMIZED) {
                 LayoutAll(LOWORD(lParam), HIWORD(lParam));
             }
+            return 0;
+        }
+
+        case WM_MOVE:
+        case WM_EXITSIZEMOVE: {
+            // 拖动/缩放结束后整窗重绘，避免移动过程中留下的残影
+            if (g_card_view) InvalidateRect(g_card_view, nullptr, TRUE);
+            InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
 
@@ -1203,7 +1266,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     std::string err;
                     ApplyCardToConfig(i, tmp, err);
                 }
-                SaveSecretToConfig();
                 g_mgr->StopAll(false);
             }
             DestroyWindow(hwnd);
@@ -1212,6 +1274,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY:
             g_stopping.store(true);
+            g_card_view = nullptr;
             g_hwnd = nullptr;
             PostQuitMessage(0);
             return 0;
@@ -1254,11 +1317,22 @@ int RunGuiMain(HINSTANCE hInstance, int nCmdShow) {
     wc.hIconSm       = wc.hIcon;
     RegisterClassExW(&wc);
 
+    const wchar_t* kCardViewClass = L"P2PTunCardViewClass";
+    WNDCLASSEXW wcv{};
+    wcv.cbSize        = sizeof(wcv);
+    wcv.style         = CS_HREDRAW | CS_VREDRAW;
+    wcv.lpfnWndProc   = CardViewProc;
+    wcv.hInstance     = hInstance;
+    wcv.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    wcv.hbrBackground = nullptr;
+    wcv.lpszClassName = kCardViewClass;
+    RegisterClassExW(&wcv);
+
     UpdateDpiFromWindow(GetDesktopWindow());
     HWND hwnd = CreateWindowExW(
         0, kClassName, L"p2ptun 穿透管理器",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
-        CW_USEDEFAULT, CW_USEDEFAULT, Scale(600), Scale(560),
+        CW_USEDEFAULT, CW_USEDEFAULT, Scale(600), Scale(620),
         nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) return 1;
 
