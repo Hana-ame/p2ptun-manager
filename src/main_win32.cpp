@@ -1266,7 +1266,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     std::string err;
                     ApplyCardToConfig(i, tmp, err);
                 }
-                g_mgr->StopAll(false);
+                g_mgr->StopAll(true);
             }
             DestroyWindow(hwnd);
             return 0;
@@ -1302,7 +1302,8 @@ int RunGuiMain(HINSTANCE hInstance, int nCmdShow) {
 
     auto mgr = std::make_unique<p2ptun::MultiTunnelManager>(DefaultConfigFileNextToExe());
     g_mgr = mgr.get();
-    mgr->StartAutoEnabled();
+    // GUI 启动后初始状态一律停在停止：不自动拉起上次的隧道，并把 enabled 落盘为 false
+    mgr->StopAll(true);
 
     const wchar_t* kClassName = L"P2PTunMinimalCardClass";
     WNDCLASSEXW wc{};
