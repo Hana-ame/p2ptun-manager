@@ -591,8 +591,6 @@ bool MultiTunnelManager::StartInstanceLocked(ManagedInstance& inst, std::string&
         CloseHandle(hReadPipe);
     });
 
-    inst.watchdog_restarts = 0;
-
     logs_.Append(prefix, "▶ 隧道已启动 (PID=" + std::to_string(inst.pid) + ", 方向=" + inst.rule.mode +
                          ", ID=" + inst.rule.name + ", 端口=" + inst.rule.port + ")");
     return true;
@@ -652,6 +650,10 @@ bool MultiTunnelManager::StartTunnel(const std::string& id, std::string& out_err
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& inst : instances_) {
         if (inst->rule.id == id) {
+            {
+                std::lock_guard<std::mutex> ilock(inst->mu);
+                inst->watchdog_restarts = 0; // 只有主动启动才清零看门狗计数
+            }
             bool ok = StartInstanceLocked(*inst, out_err);
             std::string save_err;
             SaveConfigLocked(save_err);
@@ -888,7 +890,19 @@ void MultiTunnelManager::PollAllStatuses() {
         ids.swap(restart_queue_);
         for (const auto& rid : ids) {
             std::string err;
-            StartTunnel(rid, err);
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto& inst : instances_) {
+                if (inst->rule.id != rid) continue;
+                bool still_enabled = false;
+                {
+                    std::lock_guard<std::mutex> ilock(inst->mu);
+                    still_enabled = inst->rule.enabled;
+                }
+                if (!still_enabled) break; // 期间被手动停止或规则被删则不再拉起
+                // 看门狗重启不能走 StartTunnel（那个会清零 watchdog_restarts，5 次上限就永远到不了）
+                StartInstanceLocked(*inst, err);
+                break;
+            }
         }
     }
 }
