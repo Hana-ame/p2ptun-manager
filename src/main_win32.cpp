@@ -25,10 +25,12 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
@@ -38,6 +40,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 namespace {
 
@@ -48,6 +51,8 @@ constexpr int IDC_BTN_ADD       = 1003;
 constexpr int IDC_BTN_LOG       = 1004;
 constexpr int IDC_EDT_LOG       = 1005;
 constexpr int IDC_BTN_CLEAR_LOG = 1006;
+constexpr int IDC_BTN_DOWNLOAD  = 1007;
+constexpr int IDC_BTN_RELEASES  = 1008;
 
 constexpr int CARD_BASE   = 3000;
 constexpr int CARD_STRIDE = 8;
@@ -64,6 +69,8 @@ enum CardSlot : int {
 };
 
 constexpr UINT WM_APP_REFRESH = WM_APP + 11;
+constexpr UINT WM_APP_DOWNLOAD_PROGRESS = WM_APP + 12;
+constexpr UINT WM_APP_DOWNLOAD_DONE     = WM_APP + 13;
 
 // ---------------------------------------------------------------------------
 // 配色（浅色扁平）
@@ -107,6 +114,8 @@ HWND g_btn_add     = nullptr;
 HWND g_btn_log     = nullptr;
 HWND g_edt_log     = nullptr;
 HWND g_btn_clear   = nullptr;
+HWND g_btn_download = nullptr;
+HWND g_btn_releases = nullptr;
 
 HFONT g_font       = nullptr;
 HFONT g_font_bold  = nullptr;
@@ -147,6 +156,8 @@ int  g_card_view_w = 0;
 int  g_client_w    = 0;
 int  g_client_h    = 0;
 std::atomic<bool> g_stopping{false};
+std::atomic<bool> g_downloading{false};
+std::atomic<int>  g_download_percent{-1};
 std::thread g_poll_thread;
 
 // ---------------------------------------------------------------------------
@@ -498,11 +509,15 @@ void LayoutAll(int width, int height) {
     if (content_right < pad + Scale(360)) content_right = pad + Scale(360);
     g_card_view_w = content_right - pad;
 
-    // ---- 顶部：一行按钮（+ 新增隧道 … 清空 / 日志）----
+    // ---- 顶部：一行按钮（+ 新增隧道 / 下载 p2ptun / GH 发布页 … 清空 / 日志）----
     int row_y = Scale(13);
     int row_h = Scale(30);
     int gap   = Scale(8);
     MoveCtrl(g_btn_add, pad, row_y, Scale(112), row_h, true);
+    int left_x = pad + Scale(112) + gap;
+    MoveCtrl(g_btn_download, left_x, row_y, Scale(104), row_h, true);
+    left_x += Scale(104) + gap;
+    MoveCtrl(g_btn_releases, left_x, row_y, Scale(84), row_h, true);
     MoveCtrl(g_btn_log, content_right - Scale(72), row_y, Scale(72), row_h, true);
     MoveCtrl(g_btn_clear, content_right - Scale(72) - gap - Scale(56),
              row_y, Scale(56), row_h, g_show_log);
@@ -825,17 +840,39 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
         }
     }
 
-    // 顶部次级按钮文字（日志 / 清空）
+    // 顶部次级按钮文字（下载 / GH 发布页 / 日志 / 清空）
     if (slot < 0) {
-        if (id == IDC_BTN_LOG) text = g_show_log ? L"收起日志" : L"日志";
-        else if (id == IDC_BTN_CLEAR_LOG) text = L"清空";
+        if (id == IDC_BTN_LOG) {
+            text = g_show_log ? L"收起日志" : L"日志";
+        } else if (id == IDC_BTN_CLEAR_LOG) {
+            text = L"清空";
+        } else if (id == IDC_BTN_DOWNLOAD) {
+            if (g_downloading.load()) {
+                int pct = g_download_percent.load();
+                if (pct >= 0) {
+                    wchar_t buf[32] = {};
+                    wsprintfW(buf, L"下载中 %d%%", pct);
+                    text = buf;
+                } else {
+                    text = L"下载中...";
+                }
+            } else {
+                text = L"下载 p2ptun";
+            }
+        } else if (id == IDC_BTN_RELEASES) {
+            text = L"GH 发布页";
+        }
     }
 
     if (disabled) {
-        bg = CLR_GRAY_BTN;
-        fg = CLR_TEXT_FAINT;
-        border = CLR_GRAY_BTN;
-        fill_background_transparent = false;
+        if (id == IDC_BTN_DOWNLOAD && g_downloading.load()) {
+            // 下载中按钮被禁用，但保留可读样式（文字显示进度）
+        } else {
+            bg = CLR_GRAY_BTN;
+            fg = CLR_TEXT_FAINT;
+            border = CLR_GRAY_BTN;
+            fill_background_transparent = false;
+        }
     }
 
     int bw = rc.right - rc.left;
@@ -1072,6 +1109,347 @@ void SyncLogText() {
 }
 
 // ---------------------------------------------------------------------------
+// p2ptun 自动下载（GitHub Releases 最新版）
+// ---------------------------------------------------------------------------
+const wchar_t* const kP2PTunReleasesPage = L"https://github.com/Hana-ame/p2ptun/releases";
+const wchar_t* const kP2PTunFallbackUrl  = L"https://github.com/Hana-ame/p2ptun/releases/latest/download/p2ptun_windows_amd64.exe";
+
+struct DownloadResult {
+    bool ok = false;
+    std::wstring message;
+};
+
+std::wstring GetExeDir() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"";
+    std::wstring p(buf, n);
+    size_t slash = p.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? L"" : p.substr(0, slash + 1);
+}
+
+std::wstring ResolveP2PTunDownloadTarget() {
+    std::string configured;
+    if (g_mgr) configured = p2ptun::Trim(g_mgr->GetConfig().p2ptun_path);
+    if (configured.empty()) configured = "p2ptun.exe";
+    if (configured.find(':') == std::string::npos &&
+        configured.find('\\') == std::string::npos &&
+        configured.find('/') == std::string::npos) {
+        return GetExeDir() + ToW(configured);
+    }
+    return ToW(configured);
+}
+
+struct WinHttpHandle {
+    HINTERNET h = nullptr;
+    ~WinHttpHandle() { if (h) WinHttpCloseHandle(h); }
+};
+
+HINTERNET OpenWinHttpSession() {
+    HINTERNET h = WinHttpOpen(L"p2ptun-manager/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!h) {
+        h = WinHttpOpen(L"p2ptun-manager/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (h) WinHttpSetTimeouts(h, 15000, 15000, 30000, 30000);
+    return h;
+}
+
+// 在 GitHub releases JSON 里找 "key":"value"（足够解析我们关心的字段）
+std::string JsonStringValueAfter(const std::string& json, const std::string& key,
+                                 size_t from, size_t& next_pos) {
+    next_pos = from;
+    std::string needle = "\"" + key + "\"";
+    size_t k = json.find(needle, from);
+    if (k == std::string::npos) return "";
+    size_t colon = json.find(':', k + needle.size());
+    if (colon == std::string::npos) return "";
+    size_t q = colon + 1;
+    while (q < json.size() && (json[q] == ' ' || json[q] == '\t' ||
+                               json[q] == '\r' || json[q] == '\n')) {
+        ++q;
+    }
+    if (q >= json.size() || json[q] != '"') {
+        next_pos = colon + 1;
+        return "";
+    }
+    std::string out;
+    ++q;
+    while (q < json.size() && json[q] != '"') {
+        if (json[q] == '\\' && q + 1 < json.size()) {
+            char c = json[q + 1];
+            if (c == 'u') {
+                q += 6;
+                continue;
+            }
+            if (c == 'n') out.push_back('\n');
+            else if (c == 't') out.push_back('\t');
+            else out.push_back(c);
+            q += 2;
+            continue;
+        }
+        out.push_back(json[q]);
+        ++q;
+    }
+    next_pos = (q < json.size()) ? q + 1 : json.size();
+    return out;
+}
+
+bool HttpGetToString(const wchar_t* host, const wchar_t* path, bool secure,
+                     std::string& out_body, DWORD& out_status) {
+    out_body.clear();
+    out_status = 0;
+    WinHttpHandle session;
+    session.h = OpenWinHttpSession();
+    if (!session.h) return false;
+
+    WinHttpHandle connect;
+    connect.h = WinHttpConnect(session.h, host,
+                               secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT, 0);
+    if (!connect.h) return false;
+
+    WinHttpHandle request;
+    request.h = WinHttpOpenRequest(connect.h, L"GET", path, nullptr, WINHTTP_NO_REFERER,
+                                   WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                   secure ? WINHTTP_FLAG_SECURE : 0);
+    if (!request.h) return false;
+
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(request.h, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+    WinHttpAddRequestHeaders(request.h,
+        L"User-Agent: p2ptun-manager\r\nAccept: application/vnd.github+json\r\n",
+        static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+    if (!WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) return false;
+    if (!WinHttpReceiveResponse(request.h, nullptr)) return false;
+
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
+    out_status = status;
+    if (status != 200) return false;
+
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(request.h, &avail) || avail == 0) break;
+        std::string chunk(avail, '\0');
+        DWORD got = 0;
+        if (!WinHttpReadData(request.h, &chunk[0], avail, &got) || got == 0) break;
+        chunk.resize(got);
+        out_body.append(chunk);
+        if (out_body.size() > 4 * 1024 * 1024) break;
+    }
+    return true;
+}
+
+// 调 GitHub API 拿最新 release 的 tag 与 Windows amd64 资源地址；失败返回 false（调用方走兜底直链）
+bool FetchLatestP2PTunRelease(std::string& out_tag, std::string& out_url) {
+    out_tag.clear();
+    out_url.clear();
+    std::string body;
+    DWORD status = 0;
+    if (!HttpGetToString(L"api.github.com", L"/repos/Hana-ame/p2ptun/releases/latest",
+                         true, body, status)) {
+        return false;
+    }
+    size_t pos = 0;
+    out_tag = JsonStringValueAfter(body, "tag_name", 0, pos);
+    pos = 0;
+    for (;;) {
+        size_t next = 0;
+        std::string url = JsonStringValueAfter(body, "browser_download_url", pos, next);
+        if (url.empty()) break;
+        pos = next;
+        std::string lower = p2ptun::ToLower(url);
+        if (lower.find("windows") != std::string::npos &&
+            lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
+            out_url = url;
+            break;
+        }
+    }
+    return !out_url.empty();
+}
+
+bool DownloadFileToPath(const std::wstring& url, const std::wstring& target_path,
+                        HWND notify_hwnd, std::string& out_err) {
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {};
+    wchar_t url_path[2048] = {};
+    wchar_t extra[1024] = {};
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = url_path; uc.dwUrlPathLength = 2048;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 1024;
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) {
+        out_err = "URL 解析失败";
+        return false;
+    }
+    std::wstring path = url_path;
+    if (uc.lpszExtraInfo && uc.dwExtraInfoLength > 0 && extra[0]) path += extra;
+
+    WinHttpHandle session;
+    session.h = OpenWinHttpSession();
+    if (!session.h) { out_err = "WinHTTP 初始化失败"; return false; }
+
+    WinHttpHandle connect;
+    connect.h = WinHttpConnect(session.h, uc.lpszHostName, uc.nPort, 0);
+    if (!connect.h) { out_err = "无法连接 GitHub"; return false; }
+
+    WinHttpHandle request;
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    request.h = WinHttpOpenRequest(connect.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                   WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!request.h) { out_err = "创建请求失败"; return false; }
+
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(request.h, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+    WinHttpAddRequestHeaders(request.h,
+        L"User-Agent: p2ptun-manager\r\nAccept: application/octet-stream\r\n",
+        static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+    if (!WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.h, nullptr)) {
+        out_err = "无法连接 GitHub（请检查网络或代理）";
+        return false;
+    }
+
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
+    if (status != 200) {
+        out_err = "服务器返回 HTTP " + std::to_string(status);
+        return false;
+    }
+
+    DWORD content_length = 0;
+    DWORD cl_size = sizeof(content_length);
+    WinHttpQueryHeaders(request.h, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &content_length, &cl_size, WINHTTP_NO_HEADER_INDEX);
+
+    std::wstring tmp_path = target_path + L".download";
+    HANDLE hf = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        out_err = "无法创建临时文件 " + ToU8(tmp_path);
+        return false;
+    }
+
+    uint64_t total_written = 0;
+    char head[2] = {0, 0};
+    int last_percent = -1;
+    bool ok = true;
+    std::string err;
+    for (;;) {
+        if (g_stopping.load()) { ok = false; err = "已取消"; break; }
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(request.h, &avail)) {
+            ok = false; err = "下载中断"; break;
+        }
+        if (avail == 0) break;
+        if (avail > 1024 * 1024) avail = 1024 * 1024;
+        std::string chunk(avail, '\0');
+        DWORD got = 0;
+        if (!WinHttpReadData(request.h, &chunk[0], avail, &got) || got == 0) {
+            ok = false; err = "读取数据失败"; break;
+        }
+        if (total_written == 0 && got >= 2) {
+            head[0] = chunk[0];
+            head[1] = chunk[1];
+        }
+        DWORD written = 0;
+        if (!WriteFile(hf, chunk.data(), got, &written, nullptr) || written != got) {
+            ok = false; err = "写入文件失败"; break;
+        }
+        total_written += got;
+        if (content_length > 0) {
+            int pct = static_cast<int>(total_written * 100 / content_length);
+            if (pct > 100) pct = 100;
+            if (pct != last_percent) {
+                last_percent = pct;
+                g_download_percent.store(pct);
+                if (notify_hwnd && IsWindow(notify_hwnd)) {
+                    PostMessageW(notify_hwnd, WM_APP_DOWNLOAD_PROGRESS,
+                                 static_cast<WPARAM>(pct), 0);
+                }
+            }
+        }
+    }
+    CloseHandle(hf);
+
+    if (ok && (total_written < 1024 || head[0] != 'M' || head[1] != 'Z')) {
+        ok = false;
+        err = "下载内容不是有效的 Windows 可执行文件";
+    }
+    if (!ok) {
+        DeleteFileW(tmp_path.c_str());
+        out_err = err.empty() ? "下载失败" : err;
+        return false;
+    }
+    if (!MoveFileExW(tmp_path.c_str(), target_path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD e = GetLastError();
+        DeleteFileW(tmp_path.c_str());
+        out_err = "无法覆盖 " + ToU8(target_path) +
+                  "（可能 p2ptun.exe 正在运行，请先停止所有隧道），错误码 " + std::to_string(e);
+        return false;
+    }
+    return true;
+}
+
+void RunP2PTunDownload(HWND hwnd, std::wstring target_path) {
+    std::string tag;
+    std::string url;
+    std::string err;
+
+    if (!FetchLatestP2PTunRelease(tag, url)) {
+        url = ToU8(kP2PTunFallbackUrl);
+        tag.clear();
+    }
+
+    bool ok = DownloadFileToPath(ToW(url), target_path, hwnd, err);
+    auto* res = new DownloadResult();
+    res->ok = ok;
+    if (ok) {
+        std::wstring msg = L"最新版 p2ptun";
+        if (!tag.empty()) msg += L"（" + ToW(tag) + L"）";
+        msg += L" 已下载到：\n" + target_path;
+        res->message = msg;
+    } else {
+        res->message = L"下载最新 p2ptun 失败：\n" + ToW(err);
+    }
+    if (!PostMessageW(hwnd, WM_APP_DOWNLOAD_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+        delete res;
+    }
+}
+
+void StartDownloadP2PTun() {
+    if (!g_hwnd) return;
+    if (g_downloading.exchange(true)) return;
+    g_download_percent.store(-1);
+    if (g_btn_download) {
+        EnableWindow(g_btn_download, FALSE);
+        InvalidateRect(g_btn_download, nullptr, FALSE);
+    }
+    if (g_mgr) g_mgr->Logs().Append("下载", "开始从 GitHub Releases 下载最新 p2ptun.exe ...");
+    std::wstring target = ResolveP2PTunDownloadTarget();
+    HWND hwnd = g_hwnd;
+    std::thread([hwnd, target]() { RunP2PTunDownload(hwnd, target); }).detach();
+}
+
+void OpenP2PTunReleasesPage() {
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", kP2PTunReleasesPage, nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(r) <= 32) {
+        MessageBoxW(g_hwnd, L"无法打开浏览器：\nhttps://github.com/Hana-ame/p2ptun/releases",
+                    L"打开失败", MB_OK | MB_ICONWARNING);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 命令处理
 // ---------------------------------------------------------------------------
 void HandleCommand(HWND hwnd, int id, int notify_code) {
@@ -1110,6 +1488,12 @@ void HandleCommand(HWND hwnd, int id, int notify_code) {
                 g_mgr->Logs().Clear();
                 if (g_edt_log) SetWindowTextW(g_edt_log, L"");
             }
+            break;
+        case IDC_BTN_DOWNLOAD:
+            if (notify_code == BN_CLICKED) StartDownloadP2PTun();
+            break;
+        case IDC_BTN_RELEASES:
+            if (notify_code == BN_CLICKED) OpenP2PTunReleasesPage();
             break;
         default:
             break;
@@ -1192,6 +1576,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (!g_card_canvas) return -1;
 
             g_btn_add    = MakeButton(hwnd, IDC_BTN_ADD, L"+ 新增隧道");
+            g_btn_download = MakeButton(hwnd, IDC_BTN_DOWNLOAD, L"下载 p2ptun");
+            g_btn_releases = MakeButton(hwnd, IDC_BTN_RELEASES, L"GH 发布页");
             g_btn_log    = MakeButton(hwnd, IDC_BTN_LOG, L"日志");
             g_edt_log    = CreateWindowExW(
                 0, L"EDIT", L"",
@@ -1220,7 +1606,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
                 }
             }
-            HWND tops[3] = {g_btn_add, g_btn_log, g_btn_clear};
+            HWND tops[5] = {g_btn_add, g_btn_download, g_btn_releases, g_btn_log, g_btn_clear};
             for (HWND h : tops) {
                 if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
             }
@@ -1253,7 +1639,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = Scale(470);
+            mmi->ptMinTrackSize.x = Scale(560);
             mmi->ptMinTrackSize.y = Scale(380);
             return 0;
         }
@@ -1339,6 +1725,30 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             RefreshStatuses();
             SyncLogText();
             return 0;
+
+        case WM_APP_DOWNLOAD_PROGRESS:
+            if (g_btn_download && g_downloading.load()) {
+                InvalidateRect(g_btn_download, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_APP_DOWNLOAD_DONE: {
+            g_downloading.store(false);
+            g_download_percent.store(-1);
+            if (g_btn_download) {
+                EnableWindow(g_btn_download, TRUE);
+                InvalidateRect(g_btn_download, nullptr, FALSE);
+            }
+            DownloadResult* res = reinterpret_cast<DownloadResult*>(lParam);
+            if (res) {
+                if (g_mgr) g_mgr->Logs().Append("下载", ToU8(res->message));
+                MessageBoxW(hwnd, res->message.c_str(),
+                            res->ok ? L"下载完成" : L"下载 p2ptun 失败",
+                            MB_OK | (res->ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+                delete res;
+            }
+            return 0;
+        }
 
         case WM_CLOSE: {
             if (g_mgr) {
