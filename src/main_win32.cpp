@@ -459,10 +459,6 @@ void LayoutAll(int width, int height) {
     g_card_area_h = card_bottom - card_top;
     if (g_card_area_h < Scale(40)) g_card_area_h = Scale(40);
 
-    if (g_card_view) {
-        MoveWindow(g_card_view, 0, card_top, width, g_card_area_h, TRUE);
-    }
-
     int card_w = content_right - pad;
     if (card_w < Scale(360)) card_w = Scale(360);
 
@@ -486,6 +482,9 @@ void LayoutAll(int width, int height) {
     SetScrollInfo(g_hwnd, SB_VERT, &si, TRUE);
 
     // 卡片坐标 = 视口子窗口客户区坐标（滚动偏移已扣除）
+    struct PendingMove { HWND h; RECT rc; bool visible; };
+    std::vector<PendingMove> moves;
+    moves.reserve(g_cards.size() * 8);
     for (size_t i = 0; i < g_cards.size(); ++i) {
         Card& c = g_cards[i];
         int y = static_cast<int>(i) * (card_h + card_gap) - g_scroll;
@@ -493,17 +492,51 @@ void LayoutAll(int width, int height) {
 
         bool visible = (c.rc.bottom > 0) && (c.rc.top < g_card_area_h);
         CardMetrics m = ComputeCardMetrics(c.rc);
-        MoveCtrlRect(c.h_id,     m.ed_id,      visible);
-        MoveCtrlRect(c.h_port,   m.ed_port,    visible);
-        MoveCtrlRect(c.h_secret, m.ed_secret,  visible);
-        MoveCtrlRect(c.h_rand,   m.btn_rand,   visible);
-        MoveCtrlRect(c.h_del,    m.btn_del,    visible);
-        MoveCtrlRect(c.h_server, m.btn_server, visible);
-        MoveCtrlRect(c.h_client, m.btn_client, visible);
-        MoveCtrlRect(c.h_stop,   m.btn_stop,   visible);
+        moves.push_back({c.h_id,     m.ed_id,      visible});
+        moves.push_back({c.h_port,   m.ed_port,    visible});
+        moves.push_back({c.h_secret, m.ed_secret,  visible});
+        moves.push_back({c.h_rand,   m.btn_rand,   visible});
+        moves.push_back({c.h_del,    m.btn_del,    visible});
+        moves.push_back({c.h_server, m.btn_server, visible});
+        moves.push_back({c.h_client, m.btn_client, visible});
+        moves.push_back({c.h_stop,   m.btn_stop,   visible});
     }
 
-    if (g_card_view) InvalidateRect(g_card_view, nullptr, FALSE);
+    // 视口 + 所有卡片控件原子移动（DeferWindowPos 一次提交），
+    // 避免滚动条拖动过程中控件一帧帧挪动、父窗口没来得及重绘而留下残影。
+    bool deferred_ok = false;
+    if (g_card_view) {
+        HDWP hdwp = BeginDeferWindowPos(1 + static_cast<int>(moves.size()));
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, g_card_view, nullptr, 0, card_top, width, g_card_area_h,
+                                  SWP_NOZORDER | SWP_NOACTIVATE);
+            if (hdwp) {
+                for (const auto& mv : moves) {
+                    if (!mv.h) continue;
+                    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE |
+                                 (mv.visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+                    hdwp = DeferWindowPos(hdwp, mv.h, nullptr, mv.rc.left, mv.rc.top,
+                                          mv.rc.right - mv.rc.left, mv.rc.bottom - mv.rc.top, flags);
+                    if (!hdwp) break;
+                }
+            }
+            if (hdwp) deferred_ok = (EndDeferWindowPos(hdwp) != FALSE);
+        }
+    }
+    if (!deferred_ok) {
+        if (g_card_view) MoveWindow(g_card_view, 0, card_top, width, g_card_area_h, TRUE);
+        for (const auto& mv : moves) {
+            if (!mv.h) continue;
+            MoveCtrlRect(mv.h, mv.rc, mv.visible);
+        }
+    }
+
+    // 同步整帧重绘：背景 + 卡片 + 所有子控件一次画完再返回消息循环，
+    // 连续滚动时不会出现"新控件叠在旧画面上"的半帧。
+    if (g_card_view) {
+        RedrawWindow(g_card_view, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOFRAME);
+    }
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -1080,7 +1113,6 @@ LRESULT CALLBACK CardViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_hwnd) return SendMessageW(g_hwnd, WM_MOUSEWHEEL, wParam, lParam);
             return 0;
         case WM_SIZE:
-        case WM_MOVE:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
     }
@@ -1157,11 +1189,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
-        case WM_MOVE:
         case WM_EXITSIZEMOVE: {
-            // 拖动/缩放结束后整窗重绘，避免移动过程中留下的残影
-            if (g_card_view) InvalidateRect(g_card_view, nullptr, TRUE);
-            InvalidateRect(hwnd, nullptr, TRUE);
+            // 拖动/缩放结束后强制整窗重绘一次（移动过程中不重绘，交给系统/合成器搬移）
+            if (g_card_view) {
+                RedrawWindow(g_card_view, nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOFRAME);
+            }
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
             return 0;
         }
 
