@@ -273,7 +273,7 @@ void DestroyUiResources() {
 HWND MakeEdit(HWND parent, int id, const std::string& text, DWORD extra_style = 0) {
     HWND h = CreateWindowExW(
         0, L"EDIT", ToW(text).c_str(),
-        WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL | extra_style,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | ES_LEFT | ES_AUTOHSCROLL | extra_style,
         0, 0, 10, 10, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
         GetModuleHandleW(nullptr), nullptr);
     if (h) {
@@ -287,7 +287,7 @@ HWND MakeEdit(HWND parent, int id, const std::string& text, DWORD extra_style = 
 HWND MakeButton(HWND parent, int id, const std::wstring& text) {
     HWND h = CreateWindowExW(
         0, L"BUTTON", text.c_str(),
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | BS_OWNERDRAW | WS_TABSTOP,
         0, 0, 10, 10, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
         GetModuleHandleW(nullptr), nullptr);
     if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
@@ -420,6 +420,60 @@ void MoveCtrlRect(HWND h, const RECT& rc, bool visible) {
     MoveCtrl(h, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, visible);
 }
 
+// 批量原子更新卡片与子控件位置（禁 CopyBits + 暂停重绘 + 一次性同步刷新），消除滚动拖尾残影
+void UpdateCardPositions(bool immediate_redraw) {
+    if (!g_card_view) return;
+    const int pad      = Scale(L_PADX);
+    const int card_w   = std::max(Scale(360), g_card_view_w);
+    const int card_h   = Scale(L_CARD_H);
+    const int card_gap = Scale(L_CARD_GAP);
+
+    SendMessageW(g_card_view, WM_SETREDRAW, FALSE, 0);
+
+    const int ctrl_count = static_cast<int>(g_cards.size()) * 8;
+    HDWP hdwp = ctrl_count > 0 ? BeginDeferWindowPos(ctrl_count) : nullptr;
+    const UINT base_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS;
+
+    auto move_one = [&](HWND h, const RECT& rc, bool vis) {
+        if (!h) return;
+        UINT flags = vis
+            ? (base_flags | SWP_SHOWWINDOW)
+            : (base_flags | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW);
+        int x = rc.left;
+        int y = rc.top;
+        int w = rc.right - rc.left;
+        int hgt = rc.bottom - rc.top;
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, h, nullptr, x, y, w, hgt, flags);
+        } else {
+            SetWindowPos(h, nullptr, x, y, w, hgt, flags);
+        }
+    };
+
+    for (size_t i = 0; i < g_cards.size(); ++i) {
+        Card& c = g_cards[i];
+        int y = static_cast<int>(i) * (card_h + card_gap) - g_scroll;
+        c.rc = MakeRect(pad, y, pad + card_w, y + card_h);
+
+        bool visible = (c.rc.bottom > 0) && (c.rc.top < g_card_area_h);
+        CardMetrics m = ComputeCardMetrics(c.rc);
+        move_one(c.h_id,     m.ed_id,      visible);
+        move_one(c.h_port,   m.ed_port,    visible);
+        move_one(c.h_secret, m.ed_secret,  visible);
+        move_one(c.h_rand,   m.btn_rand,   visible);
+        move_one(c.h_del,    m.btn_del,    visible);
+        move_one(c.h_server, m.btn_server, visible);
+        move_one(c.h_client, m.btn_client, visible);
+        move_one(c.h_stop,   m.btn_stop,   visible);
+    }
+
+    if (hdwp) EndDeferWindowPos(hdwp);
+
+    SendMessageW(g_card_view, WM_SETREDRAW, TRUE, 0);
+    UINT rdw = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | (immediate_redraw ? RDW_UPDATENOW : 0);
+    RedrawWindow(g_card_view, nullptr, nullptr, rdw);
+}
+
 void LayoutAll(int width, int height) {
     if (!g_hwnd) return;
     if (width <= 0 || height <= 0) {
@@ -459,8 +513,10 @@ void LayoutAll(int width, int height) {
     g_card_area_h = card_bottom - card_top;
     if (g_card_area_h < Scale(40)) g_card_area_h = Scale(40);
 
-    int card_w = content_right - pad;
-    if (card_w < Scale(360)) card_w = Scale(360);
+    if (g_card_view) {
+        SetWindowPos(g_card_view, nullptr, 0, card_top, width, g_card_area_h,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    }
 
     const int card_h = Scale(L_CARD_H);
     const int card_gap = Scale(L_CARD_GAP);
@@ -476,67 +532,12 @@ void LayoutAll(int width, int height) {
     si.cbSize = sizeof(si);
     si.fMask  = SIF_RANGE | SIF_PAGE | SIF_POS;
     si.nMin   = 0;
-    si.nMax   = content_h;
+    si.nMax   = content_h > 0 ? (content_h - 1) : 0;
     si.nPage  = static_cast<UINT>(g_card_area_h);
     si.nPos   = g_scroll;
     SetScrollInfo(g_hwnd, SB_VERT, &si, TRUE);
 
-    // 卡片坐标 = 视口子窗口客户区坐标（滚动偏移已扣除）
-    struct PendingMove { HWND h; RECT rc; bool visible; };
-    std::vector<PendingMove> moves;
-    moves.reserve(g_cards.size() * 8);
-    for (size_t i = 0; i < g_cards.size(); ++i) {
-        Card& c = g_cards[i];
-        int y = static_cast<int>(i) * (card_h + card_gap) - g_scroll;
-        c.rc = MakeRect(pad, y, pad + card_w, y + card_h);
-
-        bool visible = (c.rc.bottom > 0) && (c.rc.top < g_card_area_h);
-        CardMetrics m = ComputeCardMetrics(c.rc);
-        moves.push_back({c.h_id,     m.ed_id,      visible});
-        moves.push_back({c.h_port,   m.ed_port,    visible});
-        moves.push_back({c.h_secret, m.ed_secret,  visible});
-        moves.push_back({c.h_rand,   m.btn_rand,   visible});
-        moves.push_back({c.h_del,    m.btn_del,    visible});
-        moves.push_back({c.h_server, m.btn_server, visible});
-        moves.push_back({c.h_client, m.btn_client, visible});
-        moves.push_back({c.h_stop,   m.btn_stop,   visible});
-    }
-
-    // 视口 + 所有卡片控件原子移动（DeferWindowPos 一次提交），
-    // 避免滚动条拖动过程中控件一帧帧挪动、父窗口没来得及重绘而留下残影。
-    bool deferred_ok = false;
-    if (g_card_view) {
-        HDWP hdwp = BeginDeferWindowPos(1 + static_cast<int>(moves.size()));
-        if (hdwp) {
-            hdwp = DeferWindowPos(hdwp, g_card_view, nullptr, 0, card_top, width, g_card_area_h,
-                                  SWP_NOZORDER | SWP_NOACTIVATE);
-            if (hdwp) {
-                for (const auto& mv : moves) {
-                    if (!mv.h) continue;
-                    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE |
-                                 (mv.visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
-                    hdwp = DeferWindowPos(hdwp, mv.h, nullptr, mv.rc.left, mv.rc.top,
-                                          mv.rc.right - mv.rc.left, mv.rc.bottom - mv.rc.top, flags);
-                    if (!hdwp) break;
-                }
-            }
-            if (hdwp) deferred_ok = (EndDeferWindowPos(hdwp) != FALSE);
-        }
-    }
-    if (!deferred_ok) {
-        if (g_card_view) MoveWindow(g_card_view, 0, card_top, width, g_card_area_h, TRUE);
-        for (const auto& mv : moves) {
-            if (!mv.h) continue;
-            MoveCtrlRect(mv.h, mv.rc, mv.visible);
-        }
-    }
-
-    // 同步整帧重绘：背景 + 卡片 + 所有子控件一次画完再返回消息循环，
-    // 连续滚动时不会出现"新控件叠在旧画面上"的半帧。
-    if (g_card_view) {
-        RedrawWindow(g_card_view, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOFRAME);
-    }
+    UpdateCardPositions(false);
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -834,6 +835,7 @@ void DrawOwnButton(const DRAWITEMSTRUCT* dis) {
         return;
     }
 
+    FillRect(hdc, &rc, g_brush_card);
     FillRoundRect(hdc, rc, radius, bg, border, border_w);
 
     SetBkMode(hdc, TRANSPARENT);
@@ -1113,6 +1115,7 @@ LRESULT CALLBACK CardViewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_hwnd) return SendMessageW(g_hwnd, WM_MOUSEWHEEL, wParam, lParam);
             return 0;
         case WM_SIZE:
+        case WM_MOVE:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
     }
@@ -1189,13 +1192,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
+        case WM_MOVE:
         case WM_EXITSIZEMOVE: {
-            // 拖动/缩放结束后强制整窗重绘一次（移动过程中不重绘，交给系统/合成器搬移）
+            // 拖动/缩放结束后整窗及子控件重绘，避免移动过程中留下的残影
             if (g_card_view) {
                 RedrawWindow(g_card_view, nullptr, nullptr,
-                             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOFRAME);
+                             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             }
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+            InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
 
@@ -1250,15 +1254,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case SB_BOTTOM:   pos = si.nMax; break;
                 default: return 0;
             }
-            int max_pos = si.nMax - static_cast<int>(si.nPage) + 1;
+            int max_pos = std::max(si.nMin, si.nMax - static_cast<int>(si.nPage) + 1);
             if (pos > max_pos) pos = max_pos;
             if (pos < si.nMin) pos = si.nMin;
             if (pos != g_scroll) {
                 g_scroll = pos;
                 SetScrollPos(hwnd, SB_VERT, g_scroll, TRUE);
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                LayoutAll(rc.right, rc.bottom);
+                UpdateCardPositions(true);
             }
             return 0;
         }
@@ -1270,15 +1272,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             si.fMask = SIF_ALL;
             GetScrollInfo(hwnd, SB_VERT, &si);
             int pos = g_scroll - MulDiv(delta, Scale(60), WHEEL_DELTA);
-            int max_pos = si.nMax - static_cast<int>(si.nPage) + 1;
+            int max_pos = std::max(si.nMin, si.nMax - static_cast<int>(si.nPage) + 1);
             if (pos > max_pos) pos = max_pos;
             if (pos < si.nMin) pos = si.nMin;
             if (pos != g_scroll) {
                 g_scroll = pos;
                 SetScrollPos(hwnd, SB_VERT, g_scroll, TRUE);
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                LayoutAll(rc.right, rc.bottom);
+                UpdateCardPositions(true);
             }
             return 0;
         }
